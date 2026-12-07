@@ -14,8 +14,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -561,6 +564,159 @@ fun ZoomableDualImage(
             } else {
                 Spacer(modifier = Modifier.weight(1f))
             }
+        }
+    }
+}
+
+
+/** Build the same request as the pager views for an image inside the continuous list. */
+private fun buildVerticalImageRequest(
+    context: android.content.Context,
+    url: String,
+    isWebDav: Boolean,
+    authHeader: String?,
+    serverUrl: String?,
+    sharpeningAmount: Int,
+    remoteRevision: String?
+): ImageRequest {
+    val isAnimated = url.isAnimationCapableImageSource()
+
+    // Handle custom schemes (webdav-zip, waiting-file, webdav-7z)
+    if (url.contains("://") || url.startsWith("waiting-file:")) {
+        return ImageRequest.Builder(context)
+            .data(android.net.Uri.parse(url))
+            .decodeOriginalImage(url)
+            .crossfade(false)
+            .apply {
+                if (sharpeningAmount > 0 && !isAnimated) {
+                    transformations(SharpenTransformation(sharpeningAmount))
+                }
+            }
+            .allowHardware(false)
+            .build()
+    }
+
+    val loaderBuilder = if (isWebDav && serverUrl != null) {
+        val fullUrl = try {
+            val baseHttpUrl = serverUrl.trimEnd('/').toHttpUrl()
+            val builder = baseHttpUrl.newBuilder()
+            url.split("/").filter { it.isNotEmpty() }.forEach {
+                builder.addPathSegment(it)
+            }
+            builder.build().toString()
+        } catch (e: Exception) {
+            val trimmedBase = serverUrl.trimEnd('/')
+            val trimmedPath = if (url.startsWith("/")) url else "/$url"
+            trimmedBase + trimmedPath
+        }
+
+        ImageRequest.Builder(context)
+            .data(fullUrl)
+            .apply {
+                if (remoteRevision != null) {
+                    val key = "webdav:$fullUrl:$remoteRevision"
+                    memoryCacheKey("$key:sharpen=$sharpeningAmount")
+                    diskCacheKey(key)
+                }
+                if (authHeader != null) {
+                    httpHeaders(NetworkHeaders.Builder().set("Authorization", authHeader).build())
+                }
+            }
+    } else {
+        ImageRequest.Builder(context)
+            .data(java.io.File(url))
+    }
+
+    return loaderBuilder
+        .decodeOriginalImage(url)
+        .crossfade(false)
+        .apply {
+            if (sharpeningAmount > 0 && !isAnimated) {
+                transformations(SharpenTransformation(sharpeningAmount))
+            }
+        }
+        .allowHardware(false)
+        .build()
+}
+
+/** A full-width image used by the PDF-like continuous vertical reading mode. */
+@Composable
+internal fun VerticalContinuousImage(
+    imageUrl: String,
+    isWebDav: Boolean,
+    authHeader: String?,
+    serverUrl: String?,
+    sharpeningAmount: Int,
+    remoteRevision: String? = null,
+    onImageLoaded: (String) -> Unit = {},
+    onHdrStatusChanged: (Boolean) -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val imageRequest = remember(imageUrl, isWebDav, authHeader, serverUrl, sharpeningAmount, remoteRevision) {
+        buildVerticalImageRequest(context, imageUrl, isWebDav, authHeader, serverUrl, sharpeningAmount, remoteRevision)
+    }
+
+    SubcomposeAsyncImage(
+        model = imageRequest,
+        contentDescription = null,
+        contentScale = ContentScale.FillWidth,
+        filterQuality = if (sharpeningAmount > 0) FilterQuality.High else FilterQuality.Medium,
+        onState = { imageState ->
+            onHdrStatusChanged(imageState.containsHdrContent())
+            if (imageState is AsyncImagePainter.State.Success) onImageLoaded(imageUrl)
+        },
+        modifier = modifier
+    ) {
+        val imageState = painter.state.collectAsState().value
+        when (imageState) {
+            is AsyncImagePainter.State.Loading -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(0.72f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(strokeWidth = 2.dp)
+                }
+            }
+            is AsyncImagePainter.State.Error -> {
+                val errorMsg = imageState.result.throwable.message ?: "Unknown error"
+                Log.e("ImageViewer", "Failed to load image: $imageUrl", imageState.result.throwable)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 200.dp)
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Image Error", color = Color.Red, style = MaterialTheme.typography.bodyMedium)
+                        Text(imageUrl.substringAfterLast("/"), color = Color.White, style = MaterialTheme.typography.labelMedium)
+                        Text(errorMsg, color = Color.Gray, style = MaterialTheme.typography.labelSmall, maxLines = 3)
+                    }
+                }
+            }
+            is AsyncImagePainter.State.Success -> {
+                val intrinsic = imageState.painter.intrinsicSize
+                val aspectRatio = if (
+                    intrinsic.width > 0f && intrinsic.height > 0f &&
+                    intrinsic.width.isFinite() && intrinsic.height.isFinite()
+                ) {
+                    intrinsic.width / intrinsic.height
+                } else {
+                    0.72f
+                }
+                Image(
+                    painter = imageState.painter,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(aspectRatio),
+                    contentScale = ContentScale.FillWidth
+                )
+            }
+            else -> {}
         }
     }
 }

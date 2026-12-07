@@ -447,6 +447,7 @@ fun SettingsScreen(
                         0 -> stringResource(R.string.image_view_single)
                         1 -> stringResource(R.string.image_view_dual)
                         2 -> stringResource(R.string.image_view_split)
+                        3 -> stringResource(R.string.image_view_vertical)
                         else -> stringResource(R.string.image_view_single)
                     }
                     ListItem(
@@ -1128,6 +1129,7 @@ fun ImageViewModeSelectionDialog(
                 ThemeOptionRow(stringResource(R.string.image_view_single), "0", currentMode.toString(), { onSelect(0) })
                 ThemeOptionRow(stringResource(R.string.image_view_dual), "1", currentMode.toString(), { onSelect(1) })
                 ThemeOptionRow(stringResource(R.string.image_view_split), "2", currentMode.toString(), { onSelect(2) })
+                ThemeOptionRow(stringResource(R.string.image_view_vertical), "3", currentMode.toString(), { onSelect(3) })
             }
         },
         confirmButton = {

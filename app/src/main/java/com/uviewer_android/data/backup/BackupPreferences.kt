@@ -71,7 +71,7 @@ object BackupPreferences {
         range("side_margin", 0..40)
         range("sharpening_amount", 0..10)
         range("dual_page_order", 0..1)
-        range("image_view_mode", 0..2)
+        range("image_view_mode", 0..3)
         require(values["max_cache_size"] as Long > 0)
         for (key in listOf("custom_doc_background_color", "custom_doc_text_color")) {
             require(Regex("#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?").matches(values[key] as String))

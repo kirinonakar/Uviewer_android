@@ -181,6 +181,7 @@
     <string name="image_view_single">한 장 보기</string>
     <string name="image_view_dual">두 장 보기</string>
     <string name="image_view_split">좌우 분할 보기</string>
+    <string name="image_view_vertical">세로 연속 스크롤</string>
 
     <string name="section_storage">저장공간</string>
     <string name="app_cache">앱 캐시</string>

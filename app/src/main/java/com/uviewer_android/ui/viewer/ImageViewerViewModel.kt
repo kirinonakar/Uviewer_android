@@ -34,7 +34,7 @@ data class ImageViewerUiState(
 )
 
 enum class ViewMode {
-    SINGLE, DUAL, SPLIT
+    SINGLE, DUAL, SPLIT, VERTICAL
 }
 
     class ImageViewerViewModel(
@@ -48,7 +48,16 @@ enum class ViewMode {
         private val cacheManager: com.uviewer_android.data.utils.CacheManager
     ) : AndroidViewModel(application) {
 
-    private val _uiState = MutableStateFlow(ImageViewerUiState())
+    private val _uiState = MutableStateFlow(
+        ImageViewerUiState(
+            viewMode = when (userPreferencesRepository.imageViewMode.value) {
+                1 -> ViewMode.DUAL
+                2 -> ViewMode.SPLIT
+                3 -> ViewMode.VERTICAL
+                else -> ViewMode.SINGLE
+            }
+        )
+    )
     val uiState: StateFlow<ImageViewerUiState> = _uiState.asStateFlow()
 
     // Preferences
@@ -513,7 +522,8 @@ enum class ViewMode {
         val nextMode = when (_uiState.value.viewMode) {
             ViewMode.SINGLE -> ViewMode.DUAL
             ViewMode.DUAL -> ViewMode.SPLIT
-            ViewMode.SPLIT -> ViewMode.SINGLE
+            ViewMode.SPLIT -> ViewMode.VERTICAL
+            ViewMode.VERTICAL -> ViewMode.SINGLE
         }
         _uiState.value = _uiState.value.copy(viewMode = nextMode)
     }

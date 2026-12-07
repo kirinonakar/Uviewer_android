@@ -11,6 +11,9 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.gestures.*
@@ -44,6 +47,7 @@ import coil3.request.ImageRequest
 import androidx.compose.ui.draw.clipToBounds
 import com.uviewer_android.ui.AppViewModelProvider
 import com.uviewer_android.MainActivity
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import androidx.activity.compose.BackHandler
@@ -215,7 +219,7 @@ fun ImageViewerScreen(
         val isZip = filePath.lowercase().let { it.endsWith(".zip") || it.endsWith(".cbz") || it.endsWith(".rar") || it.endsWith(".cbr") || it.endsWith(".7z") || it.endsWith(".cb7") }
         val viewMode = uiState.viewMode
         val pageCount = when (viewMode) {
-            ViewMode.SINGLE -> totalImages
+            ViewMode.SINGLE, ViewMode.VERTICAL -> totalImages
             ViewMode.DUAL -> (totalImages + 1) / 2
             ViewMode.SPLIT -> totalImages * 2
         }
@@ -233,7 +237,7 @@ fun ImageViewerScreen(
         // Recreate pagerState when viewMode or images change, maintaining current relative position
         val pagerState = key(viewMode, uiState.images) {
             val initial = when (viewMode) {
-                ViewMode.SINGLE -> currentPageIndex
+                ViewMode.SINGLE, ViewMode.VERTICAL -> currentPageIndex
                 ViewMode.DUAL -> currentPageIndex / 2
                 ViewMode.SPLIT -> currentPageIndex * 2
             }
@@ -241,20 +245,52 @@ fun ImageViewerScreen(
                 pageCount
             }
         }
+        // In continuous mode the list is the scroll source; the pager only mirrors its index.
+        val verticalListState = key(viewMode, uiState.images) {
+            rememberLazyListState(
+                initialFirstVisibleItemIndex = currentPageIndex.coerceIn(0, (totalImages - 1).coerceAtLeast(0))
+            )
+        }
+        val scrollToPageAndList: suspend (Int) -> Unit = remember(
+            pagerState, verticalListState, pageCount, viewMode, totalImages
+        ) {
+            { page ->
+                val target = page.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+                if (viewMode == ViewMode.VERTICAL) {
+                    // The pager is not composed in continuous mode, so drive the list directly.
+                    val imageIndex = target.coerceIn(0, (totalImages - 1).coerceAtLeast(0))
+                    currentPageIndex = imageIndex
+                    verticalListState.scrollToItem(imageIndex)
+                } else {
+                    pagerState.scrollToPage(target)
+                }
+            }
+        }
 
         LaunchedEffect(uiState.initialIndex, uiState.images) {
             if (uiState.images.isNotEmpty() && appliedInitialIndex != uiState.initialIndex) {
                 val targetIndex = uiState.initialIndex.coerceIn(0, totalImages - 1)
                 val targetPage = when (viewMode) {
-                    ViewMode.SINGLE -> targetIndex
+                    ViewMode.SINGLE, ViewMode.VERTICAL -> targetIndex
                     ViewMode.DUAL -> targetIndex / 2
                     ViewMode.SPLIT -> targetIndex * 2
                 }.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
 
                 currentPageIndex = targetIndex
-                pagerState.scrollToPage(targetPage)
+                scrollToPageAndList(targetPage)
                 appliedInitialIndex = uiState.initialIndex
             }
+        }
+
+        LaunchedEffect(viewMode, verticalListState, totalImages) {
+            if (viewMode != ViewMode.VERTICAL) return@LaunchedEffect
+            snapshotFlow { verticalListState.firstVisibleItemIndex }
+                .distinctUntilChanged()
+                .collect { index ->
+                    val safeIndex = index.coerceIn(0, (totalImages - 1).coerceAtLeast(0))
+                    currentPageIndex = safeIndex
+                    viewModel.updateProgress(safeIndex)
+                }
         }
 
         androidx.compose.runtime.DisposableEffect(isFullScreen, uiState, currentPageIndex, viewMode, pageCount) {
@@ -314,11 +350,11 @@ fun ImageViewerScreen(
                                 if (targetIdx != currentPageIndex) {
                                     scope.launch {
                                         val targetPage = when (viewMode) {
-                                            ViewMode.SINGLE -> targetIdx
+                                            ViewMode.SINGLE, ViewMode.VERTICAL -> targetIdx
                                             ViewMode.DUAL -> targetIdx / 2
                                             ViewMode.SPLIT -> targetIdx * 2
                                         }
-                                        pagerState.scrollToPage(targetPage.coerceIn(0, pageCount - 1))
+                                        scrollToPageAndList(targetPage)
                                     }
                                 }
                             },
@@ -356,25 +392,28 @@ fun ImageViewerScreen(
         
         // Update currentPageIndex when pager changes
         LaunchedEffect(pagerState.currentPage, viewMode) {
+             if (viewMode == ViewMode.VERTICAL) return@LaunchedEffect
              currentPageIndex = when (viewMode) {
                  ViewMode.SINGLE -> pagerState.currentPage
                  ViewMode.DUAL -> pagerState.currentPage * 2
                  ViewMode.SPLIT -> pagerState.currentPage / 2
+                 ViewMode.VERTICAL -> currentPageIndex
              }
              viewModel.updateProgress(currentPageIndex)
-        }
+         }
 
-        LaunchedEffect(currentActivity) {
+        LaunchedEffect(currentActivity, pagerState, pageCount, scrollToPageAndList, viewMode) {
             currentActivity?.keyEvents?.collect { keyCode ->
+                val current = if (viewMode == ViewMode.VERTICAL) currentPageIndex else pagerState.currentPage
                 if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) {
                     // Previous image
-                    if (pagerState.currentPage > 0) {
-                        pagerState.scrollToPage(pagerState.currentPage - 1)
+                    if (current > 0) {
+                        scrollToPageAndList(current - 1)
                     }
                 } else if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
                     // Next image
-                    if (pagerState.currentPage < pageCount - 1) {
-                        pagerState.scrollToPage(pagerState.currentPage + 1)
+                    if (current < pageCount - 1) {
+                        scrollToPageAndList(current + 1)
                     }
                 }
             }
@@ -382,6 +421,7 @@ fun ImageViewerScreen(
 
         val visibleImagePaths = when (viewMode) {
             ViewMode.SINGLE -> listOfNotNull(uiState.images.getOrNull(pagerState.currentPage)?.path)
+            ViewMode.VERTICAL -> listOfNotNull(uiState.images.getOrNull(currentPageIndex)?.path)
             ViewMode.DUAL -> {
                 val firstIndex = pagerState.currentPage * 2
                 val orderedIndices = if (dualPageOrder == 1) {
@@ -432,9 +472,10 @@ fun ImageViewerScreen(
                             } else ""
                         }
                         else -> {
-                            if (pagerState.currentPage >= 0 && pagerState.currentPage < uiState.images.size) {
-                                val progress = if (isZip) " [${pagerState.currentPage + 1}/$totalImages]" else ""
-                                uiState.images[pagerState.currentPage].name + progress
+                            val index = if (viewMode == ViewMode.VERTICAL) currentPageIndex else pagerState.currentPage
+                            if (index >= 0 && index < uiState.images.size) {
+                                val progress = if (isZip) " [${index + 1}/$totalImages]" else ""
+                                uiState.images[index].name + progress
                             } else ""
                         }
                     }
@@ -472,6 +513,7 @@ fun ImageViewerScreen(
                                     val currentImageIndex = when (viewMode) {
                                         ViewMode.DUAL -> (pagerState.currentPage * 2).coerceAtMost(uiState.images.size - 1)
                                         ViewMode.SPLIT -> (pagerState.currentPage / 2).coerceAtMost(uiState.images.size - 1)
+                                        ViewMode.VERTICAL -> currentPageIndex.coerceAtMost(uiState.images.size - 1)
                                         else -> pagerState.currentPage
                                     }
                                     IconButton(onClick = { 
@@ -489,6 +531,7 @@ fun ImageViewerScreen(
                                                 ViewMode.SINGLE -> Icons.Default.ViewCarousel
                                                 ViewMode.DUAL -> Icons.Default.ViewAgenda
                                                 ViewMode.SPLIT -> Icons.Default.VerticalSplit
+                                                ViewMode.VERTICAL -> Icons.Default.ViewStream
                                             }, 
                                             contentDescription = "Toggle View Mode",
                                             modifier = Modifier.size(24.dp)
@@ -605,7 +648,7 @@ fun ImageViewerScreen(
                     .fillMaxSize()
                     .padding(innerPadding)
                     .background(Color.Black)
-                    .pointerInput(pagerState, viewMode) {
+                    .pointerInput(pagerState, viewMode, scrollToPageAndList) {
                         detectTapGestures(
                             onTap = { offset ->
                                 scope.launch {
@@ -624,15 +667,15 @@ fun ImageViewerScreen(
                                             onToggleFullScreen()
                                         }
                                         goPrev -> {
-                                            val current = pagerState.currentPage
+                                            val current = if (viewMode == ViewMode.VERTICAL) currentPageIndex else pagerState.currentPage
                                             if (current > 0) {
-                                                pagerState.scrollToPage(current - 1)
+                                                scrollToPageAndList(current - 1)
                                             }
                                         }
                                         goNext -> {
-                                            val current = pagerState.currentPage
+                                            val current = if (viewMode == ViewMode.VERTICAL) currentPageIndex else pagerState.currentPage
                                             if (current < pageCount - 1) {
-                                                pagerState.scrollToPage(current + 1)
+                                                scrollToPageAndList(current + 1)
                                             }
                                         }
                                         else -> {
@@ -644,6 +687,31 @@ fun ImageViewerScreen(
                         )
                     }
             ) {
+                if (viewMode == ViewMode.VERTICAL) {
+                    LazyColumn(
+                        state = verticalListState,
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        contentPadding = PaddingValues(vertical = 2.dp)
+                    ) {
+                        itemsIndexed(
+                            items = uiState.images,
+                            key = { _, image -> image.path }
+                        ) { index, image ->
+                            VerticalContinuousImage(
+                                imageUrl = image.path,
+                                remoteRevision = image.remoteRevision,
+                                isWebDav = uiState.isContentLoadedFromWebDav,
+                                authHeader = uiState.authHeader,
+                                serverUrl = uiState.serverUrl,
+                                sharpeningAmount = uiState.sharpeningAmount,
+                                onImageLoaded = { loadedImagePaths[it] = true },
+                                onHdrStatusChanged = { isHdr -> updateHdrImageStatus(image.path, isHdr) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                } else {
                 val currentScale = if (uiState.persistZoom) globalScale else (scales[pagerState.currentPage] ?: 1f)
                 HorizontalPager(
                     state = pagerState,
@@ -722,6 +790,7 @@ fun ImageViewerScreen(
                             }
                         }
                     }
+                }
                 }
             }
         }

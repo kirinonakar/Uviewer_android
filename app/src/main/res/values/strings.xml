@@ -133,6 +133,7 @@
     <string name="image_view_single">Single Image</string>
     <string name="image_view_dual">Dual Page</string>
     <string name="image_view_split">Split View</string>
+    <string name="image_view_vertical">Vertical Scroll</string>
 
     <string name="section_storage">Storage</string>
     <string name="app_cache">App Cache</string>
