@@ -529,7 +529,7 @@ fun ImageViewerScreen(
                                         Icon(
                                             when (viewMode) {
                                                 ViewMode.SINGLE -> Icons.Default.ViewCarousel
-                                                ViewMode.DUAL -> Icons.Default.ViewAgenda
+                                                ViewMode.DUAL -> Icons.Default.ViewColumn
                                                 ViewMode.SPLIT -> Icons.Default.VerticalSplit
                                                 ViewMode.VERTICAL -> Icons.Default.ViewStream
                                             }, 
