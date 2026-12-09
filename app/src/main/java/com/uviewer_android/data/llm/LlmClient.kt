@@ -41,6 +41,7 @@ class LlmClient(
      */
     private val openCodeReasoningEfforts = ConcurrentHashMap<String, List<String>>()
     private val openCodeReasoningSupport = ConcurrentHashMap<String, Boolean>()
+    private val openCodeReasoningToggle = ConcurrentHashMap<String, Boolean>()
     private val openCodeProtocols = ConcurrentHashMap<String, OpenCodeProtocol>()
     private val openCodeBaseUrls =
         ConcurrentHashMap<String, Map<OpenCodeProtocol, String?>>()
@@ -300,6 +301,11 @@ class LlmClient(
         if (reasoning != null && reasoning.has("supported")) {
             openCodeReasoningSupport[key] = reasoning.optBoolean("supported")
         }
+        // `toggle: true` means `none` switches reasoning off even though it is
+        // not part of the effort list (DeepSeek).
+        if (reasoning != null && reasoning.has("toggle")) {
+            openCodeReasoningToggle[key] = reasoning.optBoolean("toggle")
+        }
 
         val api = model.optJSONObject("api") ?: return
         val baseUrls = mutableMapOf<OpenCodeProtocol, String?>()
@@ -538,7 +544,9 @@ class LlmClient(
                         LlmThinkingMapping.openCodeAppliedLevel(
                             level = level,
                             supportedValues = openCodeReasoningEfforts[key].orEmpty(),
-                            reasoningSupported = openCodeReasoningSupport[key]
+                            reasoningSupported = openCodeReasoningSupport[key],
+                            reasoningToggle = openCodeReasoningToggle[key],
+                            model = apiModel
                         )
                 }
             }
@@ -569,6 +577,7 @@ class LlmClient(
             }
         val reasoningEfforts = openCodeReasoningEfforts[metadataKey].orEmpty()
         val reasoningSupported = openCodeReasoningSupport[metadataKey]
+        val reasoningToggle = openCodeReasoningToggle[metadataKey]
 
         return when (protocol) {
             OpenCodeProtocol.RESPONSES -> requestOpenCodeResponses(
@@ -580,6 +589,7 @@ class LlmClient(
                 selectedText = selectedText,
                 reasoningEfforts = reasoningEfforts,
                 reasoningSupported = reasoningSupported,
+                reasoningToggle = reasoningToggle,
                 sessionId = sessionId
             )
 
@@ -592,6 +602,7 @@ class LlmClient(
                 selectedText = selectedText,
                 reasoningEfforts = reasoningEfforts,
                 reasoningSupported = reasoningSupported,
+                reasoningToggle = reasoningToggle,
                 sessionId = sessionId
             )
 
@@ -651,6 +662,7 @@ class LlmClient(
         selectedText: String,
         reasoningEfforts: List<String>,
         reasoningSupported: Boolean?,
+        reasoningToggle: Boolean?,
         sessionId: String?
     ): String {
         val requestJson = JSONObject()
@@ -663,9 +675,11 @@ class LlmClient(
         // deliberately omitted, and the effort is only clamped when the model
         // list reported which values this model supports.
         val effort = LlmThinkingMapping.openCodeEffort(
-            thinkingLevel,
-            reasoningEfforts,
-            reasoningSupported
+            level = thinkingLevel,
+            supportedValues = reasoningEfforts,
+            reasoningSupported = reasoningSupported,
+            reasoningToggle = reasoningToggle,
+            model = model
         )
         if (effort != null) {
             requestJson.put("reasoning", JSONObject().put("effort", effort))
@@ -701,6 +715,7 @@ class LlmClient(
         selectedText: String,
         reasoningEfforts: List<String>,
         reasoningSupported: Boolean?,
+        reasoningToggle: Boolean?,
         sessionId: String?
     ): String {
         val requestJson = JSONObject()
@@ -714,9 +729,11 @@ class LlmClient(
             .put("stream", false)
 
         val effort = LlmThinkingMapping.openCodeEffort(
-            thinkingLevel,
-            reasoningEfforts,
-            reasoningSupported
+            level = thinkingLevel,
+            supportedValues = reasoningEfforts,
+            reasoningSupported = reasoningSupported,
+            reasoningToggle = reasoningToggle,
+            model = model
         )
         if (effort != null) {
             requestJson.put("reasoning_effort", effort)

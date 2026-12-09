@@ -318,4 +318,74 @@ class LlmThinkingMappingTest {
             )
         )
     }
+
+    @Test
+    fun openCodeSendsNoneWhenTheModelExposesAReasoningToggle() {
+        // DeepSeek: effort = [low, high, max] plus toggle = true. Omitting the
+        // field would leave the server on its default profile instead of off.
+        assertEquals(
+            "none",
+            LlmThinkingMapping.openCodeEffort(
+                level = LlmThinkingLevel.NONE,
+                supportedValues = listOf("low", "high", "max"),
+                reasoningSupported = true,
+                reasoningToggle = true,
+                model = "deepseek-v4"
+            )
+        )
+        assertNull(
+            LlmThinkingMapping.openCodeEffort(
+                level = LlmThinkingLevel.NONE,
+                supportedValues = listOf("low", "high", "max"),
+                reasoningSupported = true,
+                reasoningToggle = false,
+                model = "deepseek-v4"
+            )
+        )
+    }
+
+    @Test
+    fun deepSeekUsesItsTwoStepLadder() {
+        val efforts = listOf("low", "high", "max")
+        assertEquals(
+            "low",
+            LlmThinkingMapping.openCodeEffort(
+                LlmThinkingLevel.MINIMAL,
+                efforts,
+                model = "deepseek-v4"
+            )
+        )
+        assertEquals(
+            "low",
+            LlmThinkingMapping.openCodeEffort(
+                LlmThinkingLevel.LOW,
+                efforts,
+                model = "deepseek-v4"
+            )
+        )
+        assertEquals(
+            "high",
+            LlmThinkingMapping.openCodeEffort(
+                LlmThinkingLevel.MEDIUM,
+                efforts,
+                model = "deepseek-v4"
+            )
+        )
+        assertEquals(
+            "high",
+            LlmThinkingMapping.openCodeEffort(
+                LlmThinkingLevel.XHIGH,
+                efforts,
+                model = "deepseek-v4"
+            )
+        )
+        assertEquals(
+            "max",
+            LlmThinkingMapping.openCodeEffort(
+                LlmThinkingLevel.MAX,
+                efforts,
+                model = "deepseek-v4"
+            )
+        )
+    }
 }

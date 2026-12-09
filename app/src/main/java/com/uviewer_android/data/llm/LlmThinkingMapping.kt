@@ -85,6 +85,9 @@ internal object LlmThinkingMapping {
         OpenCodeProtocol.CHAT_COMPLETIONS
     )
 
+    /** OpenAI-style effort value that switches reasoning off. */
+    private const val OPENCODE_DISABLED_EFFORT = "none"
+
     /**
      * `claude-opus-4-5`, `claude-sonnet-4.6`, `claude-3-7-sonnet`, but also
      * integer versions such as `claude-opus-5`; the minor part is optional.
@@ -321,23 +324,69 @@ internal object LlmThinkingMapping {
      * Effort value for the OpenAI-style reasoning fields. Levels are only
      * clamped when the model list reported its supported efforts; otherwise
      * the requested level is forwarded unchanged.
+     *
+     * `reasoningToggle` mirrors `capabilities.reasoning.toggle`: some models
+     * (DeepSeek, for one) keep an on/off switch next to the effort list, and
+     * omitting the field there means "server default" (high), not off.
      */
     fun openCodeEffort(
         level: LlmThinkingLevel,
         supportedValues: List<String>,
-        reasoningSupported: Boolean? = null
+        reasoningSupported: Boolean? = null,
+        reasoningToggle: Boolean? = null,
+        model: String? = null
     ): String? {
         if (level == LlmThinkingLevel.DEFAULT) return null
         // The model list says this model does not reason at all, so the field
         // must be omitted instead of sending a level it will ignore.
         if (reasoningSupported == false) return null
+        if (level == LlmThinkingLevel.NONE) {
+            // `none` is not an effort, so it only works when the model
+            // advertises it or exposes the separate toggle flag.
+            return when {
+                supportedValues.contains(OPENCODE_DISABLED_EFFORT) -> OPENCODE_DISABLED_EFFORT
+                reasoningToggle == true -> OPENCODE_DISABLED_EFFORT
+                // No metadata at all: keep forwarding the request.
+                supportedValues.isEmpty() && reasoningToggle == null -> OPENCODE_DISABLED_EFFORT
+                else -> null
+            }
+        }
         if (supportedValues.isEmpty()) return level.storageKey
         if (supportedValues.contains(level.storageKey)) return level.storageKey
-        // Thinking cannot be disabled on this model, so leave the field out
-        // and let the model use its own default.
-        if (level == LlmThinkingLevel.NONE) return null
+        if (model != null && isDeepSeekModel(model)) {
+            return deepSeekEffort(level, supportedValues)
+        }
         val named = supportedValues.mapNotNull { LlmThinkingLevel.fromStorageKeyOrNull(it) }
         return if (named.isEmpty()) supportedValues.first() else closestSupported(level, named).storageKey
+    }
+
+    /**
+     * DeepSeek documents a two-step ladder, so medium and the upper levels all
+     * mean `high` (the generic nearest-value rule would pick `low` for medium)
+     * and minimal/low mean `low`.
+     */
+    private fun deepSeekEffort(
+        level: LlmThinkingLevel,
+        supportedValues: List<String>
+    ): String? {
+        val mapped = when (level) {
+            LlmThinkingLevel.MINIMAL,
+            LlmThinkingLevel.LOW -> "low"
+
+            LlmThinkingLevel.MEDIUM,
+            LlmThinkingLevel.HIGH,
+            LlmThinkingLevel.XHIGH -> "high"
+
+            LlmThinkingLevel.MAX -> "max"
+            else -> level.storageKey
+        }
+        if (supportedValues.contains(mapped)) return mapped
+        val named = supportedValues.mapNotNull { LlmThinkingLevel.fromStorageKeyOrNull(it) }
+        return if (named.isEmpty()) supportedValues.first() else closestSupported(level, named).storageKey
+    }
+
+    private fun isDeepSeekModel(model: String): Boolean {
+        return modelKey(model).contains("deepseek")
     }
 
     /** Level actually sent for a Google request, or `null` when omitted. */
@@ -375,9 +424,17 @@ internal object LlmThinkingMapping {
     fun openCodeAppliedLevel(
         level: LlmThinkingLevel,
         supportedValues: List<String>,
-        reasoningSupported: Boolean?
+        reasoningSupported: Boolean?,
+        reasoningToggle: Boolean? = null,
+        model: String? = null
     ): LlmThinkingLevel? {
-        val effort = openCodeEffort(level, supportedValues, reasoningSupported) ?: return null
+        val effort = openCodeEffort(
+            level,
+            supportedValues,
+            reasoningSupported,
+            reasoningToggle,
+            model
+        ) ?: return null
         return LlmThinkingLevel.fromStorageKeyOrNull(effort) ?: level
     }
 
