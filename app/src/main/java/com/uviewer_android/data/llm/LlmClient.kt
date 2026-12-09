@@ -735,7 +735,14 @@ class LlmClient(
             reasoningToggle = reasoningToggle,
             model = model
         )
-        if (effort != null) {
+        if (LlmThinkingMapping.deepSeekUsesThinkingToggle(model) &&
+            thinkingLevel == LlmThinkingLevel.NONE
+        ) {
+            // DeepSeek returns HTTP 400 for `reasoning_effort: "none"`; its
+            // Chat Completions switch is `thinking.type` and the effort must
+            // be omitted.
+            requestJson.put("thinking", JSONObject().put("type", "disabled"))
+        } else if (effort != null) {
             requestJson.put("reasoning_effort", effort)
         }
 

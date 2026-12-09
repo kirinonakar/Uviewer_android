@@ -385,6 +385,15 @@ internal object LlmThinkingMapping {
         return if (named.isEmpty()) supportedValues.first() else closestSupported(level, named).storageKey
     }
 
+    /**
+     * DeepSeek's Chat Completions endpoint rejects `reasoning_effort: "none"`
+     * with HTTP 400; reasoning is disabled with `thinking: {type: "disabled"}`
+     * and no effort field at all.
+     */
+    fun deepSeekUsesThinkingToggle(model: String): Boolean {
+        return isDeepSeekModel(model)
+    }
+
     private fun isDeepSeekModel(model: String): Boolean {
         return modelKey(model).contains("deepseek")
     }

@@ -388,4 +388,13 @@ class LlmThinkingMappingTest {
             )
         )
     }
+
+    @Test
+    fun deepSeekChatCompletionsUseTheThinkingToggle() {
+        // DeepSeek rejects `reasoning_effort: "none"` (HTTP 400); the caller
+        // must send `thinking: {type: "disabled"}` instead.
+        assertTrue(LlmThinkingMapping.deepSeekUsesThinkingToggle("deepseek-flash"))
+        assertTrue(LlmThinkingMapping.deepSeekUsesThinkingToggle("deepseek-v4"))
+        assertFalse(LlmThinkingMapping.deepSeekUsesThinkingToggle("gpt-5.6-luna"))
+    }
 }
