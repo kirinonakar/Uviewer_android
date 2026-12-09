@@ -231,19 +231,25 @@ class LlmClient(
             )
 
         // `default` intentionally does not add generationConfig or any
-        // thinking field. Gemini 2.5 uses the legacy budget field, while
-        // Gemini 3/Gemma use thinkingConfig.thinkingLevel. Google has no
-        // `none` value, so it is sent as the lowest level (`minimal`).
+        // thinking field. Gemini 2.5 uses the legacy budget field, Gemini 3
+        // uses thinkingConfig.thinkingLevel, and Gemma 4 only accepts the
+        // `minimal`/`high` on/off toggle. Google has no `none` value, so it
+        // is sent as the lowest level (`minimal`).
         if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
             val generationConfig = JSONObject()
-            if (model.lowercase(Locale.US).startsWith("gemini-2.5")) {
+            val modelKey = model.lowercase(Locale.US).removePrefix("models/")
+            if (modelKey.startsWith("gemini-2.5")) {
                 generationConfig.put("thinkingBudget", googleThinkingBudget(thinkingLevel))
             } else {
                 generationConfig.put(
                     "thinkingConfig",
                     JSONObject().put(
                         "thinkingLevel",
-                        googleThinkingLevel(thinkingLevel)
+                        if (modelKey.startsWith("gemma")) {
+                            gemmaThinkingLevel(thinkingLevel)
+                        } else {
+                            googleThinkingLevel(thinkingLevel)
+                        }
                     )
                 )
             }
@@ -300,18 +306,17 @@ class LlmClient(
 
         // Ollama calls this field `think`. Do not put it in the body when the
         // user selected Default; this lets the server/model choose its own
-        // default behavior. Ollama only accepts `false` or the low/medium/high
-        // names, so `minimal`/`low` collapse to `low` and `high`/`xhigh`/`max`
-        // collapse to `high`.
+        // default behavior. Ollama takes model-defined names from /api/show
+        // (`low`/`medium`/`high`/`max`, or e.g. `xhigh`) and only `false`
+        // disables thinking; `minimal` is not a named Ollama level, so it is
+        // sent as `low`.
         if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
             requestJson.put(
                 "think",
                 when (thinkingLevel) {
                     LlmThinkingLevel.NONE -> false
-                    LlmThinkingLevel.MINIMAL,
-                    LlmThinkingLevel.LOW -> "low"
-                    LlmThinkingLevel.MEDIUM -> "medium"
-                    else -> "high"
+                    LlmThinkingLevel.MINIMAL -> "low"
+                    else -> thinkingLevel.storageKey
                 }
             )
         }
@@ -593,6 +598,20 @@ class LlmClient(
             LlmThinkingLevel.XHIGH,
             LlmThinkingLevel.MAX -> "high"
             else -> level.storageKey
+        }
+    }
+
+    /**
+     * Gemma 4 on the Gemini API is an on/off toggle: `minimal` disables
+     * thinking and `high` enables it. Every other name is rejected with
+     * HTTP 400, so all levels clamp to one of those two values.
+     */
+    private fun gemmaThinkingLevel(level: LlmThinkingLevel): String {
+        return when (level) {
+            LlmThinkingLevel.HIGH,
+            LlmThinkingLevel.XHIGH,
+            LlmThinkingLevel.MAX -> "high"
+            else -> "minimal"
         }
     }
 
