@@ -19,24 +19,31 @@ enum class LlmProvider(
 
 enum class LlmThinkingLevel(val storageKey: String) {
     DEFAULT("default"),
+    NONE("none"),
     MINIMAL("minimal"),
-    DISABLE("disable"),
     LOW("low"),
     MEDIUM("medium"),
-    HIGH("high");
+    HIGH("high"),
+    XHIGH("xhigh"),
+    MAX("max");
 
     companion object {
+        /** Key written by older builds before `disable` was renamed to `none`. */
+        private const val LEGACY_DISABLE_KEY = "disable"
+
+        fun fromStorageKeyOrNull(value: String?): LlmThinkingLevel? {
+            if (value == LEGACY_DISABLE_KEY) return NONE
+            return entries.firstOrNull { it.storageKey == value }
+        }
+
         fun fromStorageKey(value: String?): LlmThinkingLevel {
-            return entries.firstOrNull { it.storageKey == value } ?: DEFAULT
+            return fromStorageKeyOrNull(value) ?: DEFAULT
         }
 
         fun optionsFor(provider: LlmProvider): List<LlmThinkingLevel> {
-            return when (provider) {
-                LlmProvider.GOOGLE -> listOf(DEFAULT, MINIMAL, LOW, MEDIUM, HIGH)
-                LlmProvider.OLLAMA_CLOUD -> listOf(DEFAULT, DISABLE, LOW, MEDIUM, HIGH)
-                LlmProvider.OPENCODE_GO,
-                LlmProvider.ZEN -> listOf(DEFAULT, LOW, MEDIUM, HIGH)
-            }
+            // Every provider shows the full ladder; LlmClient maps a level to
+            // the closest value the provider actually accepts.
+            return entries
         }
     }
 }

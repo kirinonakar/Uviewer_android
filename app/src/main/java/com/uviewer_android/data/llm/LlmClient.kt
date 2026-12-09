@@ -43,32 +43,45 @@ class LlmClient(
             .ifBlank { UserPreferencesRepository.DEFAULT_LLM_SYSTEM_PROMPT }
 
         return withContext(Dispatchers.IO) {
-            when (provider) {
-                LlmProvider.GOOGLE -> requestGoogle(
-                    apiKey = requireNotNull(apiKey),
-                    model = model,
-                    thinkingLevel = thinkingLevel,
-                    systemPrompt = systemPrompt,
-                    selectedText = selectedText
-                )
+            val send: (LlmThinkingLevel) -> String = { level ->
+                when (provider) {
+                    LlmProvider.GOOGLE -> requestGoogle(
+                        apiKey = requireNotNull(apiKey),
+                        model = model,
+                        thinkingLevel = level,
+                        systemPrompt = systemPrompt,
+                        selectedText = selectedText
+                    )
 
-                LlmProvider.OLLAMA_CLOUD -> requestOllamaCloud(
-                    apiKey = requireNotNull(apiKey),
-                    model = model,
-                    thinkingLevel = thinkingLevel,
-                    systemPrompt = systemPrompt,
-                    selectedText = selectedText
-                )
+                    LlmProvider.OLLAMA_CLOUD -> requestOllamaCloud(
+                        apiKey = requireNotNull(apiKey),
+                        model = model,
+                        thinkingLevel = level,
+                        systemPrompt = systemPrompt,
+                        selectedText = selectedText
+                    )
 
-                LlmProvider.OPENCODE_GO,
-                LlmProvider.ZEN -> requestOpenCode(
-                    provider = provider,
-                    apiKey = apiKey,
-                    model = model,
-                    thinkingLevel = thinkingLevel,
-                    systemPrompt = systemPrompt,
-                    selectedText = selectedText
-                )
+                    LlmProvider.OPENCODE_GO,
+                    LlmProvider.ZEN -> requestOpenCode(
+                        provider = provider,
+                        apiKey = apiKey,
+                        model = model,
+                        thinkingLevel = level,
+                        systemPrompt = systemPrompt,
+                        selectedText = selectedText
+                    )
+                }
+            }
+            try {
+                send(thinkingLevel)
+            } catch (e: IOException) {
+                // A specific model may still reject a thinking option. Retry
+                // once without it so a thinking selection never blocks the
+                // explanation the user asked for.
+                if (thinkingLevel == LlmThinkingLevel.DEFAULT || !e.isRejectedThinkingOption()) {
+                    throw e
+                }
+                send(LlmThinkingLevel.DEFAULT)
             }
         }
     }
@@ -219,7 +232,8 @@ class LlmClient(
 
         // `default` intentionally does not add generationConfig or any
         // thinking field. Gemini 2.5 uses the legacy budget field, while
-        // Gemini 3/Gemma use thinkingConfig.thinkingLevel.
+        // Gemini 3/Gemma use thinkingConfig.thinkingLevel. Google has no
+        // `none` value, so it is sent as the lowest level (`minimal`).
         if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
             val generationConfig = JSONObject()
             if (model.lowercase(Locale.US).startsWith("gemini-2.5")) {
@@ -229,7 +243,7 @@ class LlmClient(
                     "thinkingConfig",
                     JSONObject().put(
                         "thinkingLevel",
-                        thinkingLevel.storageKey
+                        googleThinkingLevel(thinkingLevel)
                     )
                 )
             }
@@ -286,14 +300,18 @@ class LlmClient(
 
         // Ollama calls this field `think`. Do not put it in the body when the
         // user selected Default; this lets the server/model choose its own
-        // default behavior.
+        // default behavior. Ollama only accepts `false` or the low/medium/high
+        // names, so `minimal`/`low` collapse to `low` and `high`/`xhigh`/`max`
+        // collapse to `high`.
         if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
             requestJson.put(
                 "think",
-                if (thinkingLevel == LlmThinkingLevel.DISABLE) {
-                    false
-                } else {
-                    thinkingLevel.storageKey
+                when (thinkingLevel) {
+                    LlmThinkingLevel.NONE -> false
+                    LlmThinkingLevel.MINIMAL,
+                    LlmThinkingLevel.LOW -> "low"
+                    LlmThinkingLevel.MEDIUM -> "medium"
+                    else -> "high"
                 }
             )
         }
@@ -461,7 +479,9 @@ class LlmClient(
                 JSONArray().put(JSONObject().put("role", "user").put("content", selectedText))
             )
 
-        if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
+        // Anthropic has no `none` effort value; omitting the field disables
+        // extended thinking, which is exactly what `none` means here.
+        if (thinkingLevel != LlmThinkingLevel.DEFAULT && thinkingLevel != LlmThinkingLevel.NONE) {
             requestJson.put(
                 "thinking",
                 JSONObject()
@@ -515,7 +535,7 @@ class LlmClient(
                     throw IOException("Provider returned an invalid response.")
                 }
                 if (!response.isSuccessful) {
-                    throw IOException(providerError(body, response.code))
+                    throw HttpErrorException(response.code, providerError(body, response.code))
                 }
                 return parse(body)
             }
@@ -524,6 +544,10 @@ class LlmClient(
         } catch (e: Exception) {
             throw IOException(e.message ?: "LLM request failed.", e)
         }
+    }
+
+    private fun IOException.isRejectedThinkingOption(): Boolean {
+        return this is HttpErrorException && (statusCode == 400 || statusCode == 422)
     }
 
     private fun providerError(body: JSONObject, statusCode: Int): String {
@@ -551,16 +575,35 @@ class LlmClient(
             LlmThinkingLevel.MINIMAL,
             LlmThinkingLevel.LOW -> 1024
             LlmThinkingLevel.MEDIUM -> 8192
-            LlmThinkingLevel.HIGH -> 24576
+            LlmThinkingLevel.HIGH,
+            LlmThinkingLevel.XHIGH,
+            LlmThinkingLevel.MAX -> 24576
             else -> 0
+        }
+    }
+
+    /**
+     * Google has no way to fully disable thinking on newer models, and it has
+     * no `xhigh`/`max` names, so those clamp to the nearest supported value.
+     */
+    private fun googleThinkingLevel(level: LlmThinkingLevel): String {
+        return when (level) {
+            LlmThinkingLevel.NONE,
+            LlmThinkingLevel.MINIMAL -> "minimal"
+            LlmThinkingLevel.XHIGH,
+            LlmThinkingLevel.MAX -> "high"
+            else -> level.storageKey
         }
     }
 
     private fun anthropicThinkingBudget(level: LlmThinkingLevel): Int {
         return when (level) {
+            LlmThinkingLevel.MINIMAL -> 1024
             LlmThinkingLevel.LOW -> 2048
             LlmThinkingLevel.MEDIUM -> 4096
             LlmThinkingLevel.HIGH -> 8192
+            LlmThinkingLevel.XHIGH -> 12288
+            LlmThinkingLevel.MAX -> 15000
             else -> 2048
         }
     }
@@ -617,6 +660,11 @@ class LlmClient(
         CHAT_COMPLETIONS,
         MESSAGES
     }
+
+    private class HttpErrorException(
+        val statusCode: Int,
+        message: String
+    ) : IOException(message)
 
     private companion object {
         const val MAX_MODEL_PAGES = 10

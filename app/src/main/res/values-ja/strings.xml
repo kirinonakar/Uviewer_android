@@ -82,11 +82,13 @@
     <string name="llm_no_models_loaded">まだモデルを読み込んでいません。</string>
     <string name="llm_thinking_level">Thinking level</string>
     <string name="llm_thinking_default">デフォルト</string>
-    <string name="llm_thinking_minimal">最小 (Gemmaモデル)</string>
-    <string name="llm_thinking_disable">無効</string>
+    <string name="llm_thinking_minimal">最小</string>
+    <string name="llm_thinking_none">なし</string>
     <string name="llm_thinking_low">低</string>
     <string name="llm_thinking_medium">中</string>
     <string name="llm_thinking_high">高</string>
+    <string name="llm_thinking_xhigh">極高</string>
+    <string name="llm_thinking_max">最大</string>
     <string name="llm_api_key">APIキー</string>
     <string name="llm_api_key_configured">設定済み</string>
     <string name="llm_api_key_not_configured">未設定</string>

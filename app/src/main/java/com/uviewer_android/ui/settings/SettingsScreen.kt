@@ -174,11 +174,13 @@ fun SettingsScreen(
                     }
                     val thinkingLabel = when (llmThinkingLevel) {
                         LlmThinkingLevel.DEFAULT -> stringResource(R.string.llm_thinking_default)
+                        LlmThinkingLevel.NONE -> stringResource(R.string.llm_thinking_none)
                         LlmThinkingLevel.MINIMAL -> stringResource(R.string.llm_thinking_minimal)
-                        LlmThinkingLevel.DISABLE -> stringResource(R.string.llm_thinking_disable)
                         LlmThinkingLevel.LOW -> stringResource(R.string.llm_thinking_low)
                         LlmThinkingLevel.MEDIUM -> stringResource(R.string.llm_thinking_medium)
                         LlmThinkingLevel.HIGH -> stringResource(R.string.llm_thinking_high)
+                        LlmThinkingLevel.XHIGH -> stringResource(R.string.llm_thinking_xhigh)
+                        LlmThinkingLevel.MAX -> stringResource(R.string.llm_thinking_max)
                     }
                     val promptPresetName = llmPromptPresets
                         .firstOrNull { it.id == selectedLlmPromptPresetId }
@@ -856,16 +858,18 @@ fun LlmThinkingLevelSelectionDialog(
         shape = RoundedCornerShape(28.dp),
         title = { Text(stringResource(R.string.llm_thinking_level)) },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 LlmThinkingLevel.optionsFor(provider).forEach { level ->
                     ThemeOptionRow(
                         label = when (level) {
                             LlmThinkingLevel.DEFAULT -> stringResource(R.string.llm_thinking_default)
+                            LlmThinkingLevel.NONE -> stringResource(R.string.llm_thinking_none)
                             LlmThinkingLevel.MINIMAL -> stringResource(R.string.llm_thinking_minimal)
-                            LlmThinkingLevel.DISABLE -> stringResource(R.string.llm_thinking_disable)
                             LlmThinkingLevel.LOW -> stringResource(R.string.llm_thinking_low)
                             LlmThinkingLevel.MEDIUM -> stringResource(R.string.llm_thinking_medium)
                             LlmThinkingLevel.HIGH -> stringResource(R.string.llm_thinking_high)
+                            LlmThinkingLevel.XHIGH -> stringResource(R.string.llm_thinking_xhigh)
+                            LlmThinkingLevel.MAX -> stringResource(R.string.llm_thinking_max)
                         },
                         mode = level.storageKey,
                         currentMode = currentLevel.storageKey,

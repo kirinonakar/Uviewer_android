@@ -82,11 +82,13 @@
     <string name="llm_no_models_loaded">아직 불러온 모델이 없습니다.</string>
     <string name="llm_thinking_level">Thinking level</string>
     <string name="llm_thinking_default">기본값</string>
-    <string name="llm_thinking_minimal">최소 (Gemma 모델)</string>
-    <string name="llm_thinking_disable">사용 안 함</string>
+    <string name="llm_thinking_minimal">최소</string>
+    <string name="llm_thinking_none">없음</string>
     <string name="llm_thinking_low">낮음</string>
     <string name="llm_thinking_medium">중간</string>
     <string name="llm_thinking_high">높음</string>
+    <string name="llm_thinking_xhigh">매우 높음</string>
+    <string name="llm_thinking_max">최대</string>
     <string name="llm_api_key">API 키</string>
     <string name="llm_api_key_configured">설정됨</string>
     <string name="llm_api_key_not_configured">설정되지 않음</string>

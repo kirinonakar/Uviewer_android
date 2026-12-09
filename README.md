@@ -33,7 +33,7 @@
 - **Markdown Responses**: LLM responses are rendered with Markdown support in the result overlay, including headings, lists, code blocks, quotes, tables, and links.
 - **Provider Support**: Google Gemini, Ollama Cloud, OpenCode Go, and OpenCode Zen.
 - **Configurable Requests**: Set the provider, model name, thinking level, and system prompt from Settings > LLM. Use **Load models** to fetch the provider's available models and select one, or enter a model name manually.
-- **Thinking Controls**: Google supports `default`, `minimal` (for Gemma models), `low`, `medium`, and `high`. Ollama Cloud supports `default`, `disable`, `low`, `medium`, and `high`. OpenCode providers support `default`, `low`, `medium`, and `high`.
+- **Thinking Controls**: Every provider lists `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. A level a provider has no wire value for is mapped to the closest one it accepts (Ollama sends `minimal` as `low` and `xhigh`/`max` as `high`, Google sends `none` as `minimal`), and an option a model still rejects is dropped and retried so the request completes.
 - **Prompt Presets**: The built-in `explain this word` system prompt can be selected directly. Custom system prompts can be saved with a name, selected later, or deleted from the prompt preset menu.
 - **Secure API Keys**: Provider API keys are stored separately in Android `EncryptedSharedPreferences` and are not written to regular user preferences.
 - **Zen Without a Key**: OpenCode Zen sends requests without an `Authorization` header when no Zen API key is configured. A personal Zen key remains optional and, when entered, is stored encrypted.

@@ -82,11 +82,13 @@
     <string name="llm_no_models_loaded">No models loaded yet.</string>
     <string name="llm_thinking_level">Thinking level</string>
     <string name="llm_thinking_default">Default</string>
-    <string name="llm_thinking_minimal">Minimal (Gemma models)</string>
-    <string name="llm_thinking_disable">Disable</string>
+    <string name="llm_thinking_minimal">Minimal</string>
+    <string name="llm_thinking_none">None</string>
     <string name="llm_thinking_low">Low</string>
     <string name="llm_thinking_medium">Medium</string>
     <string name="llm_thinking_high">High</string>
+    <string name="llm_thinking_xhigh">Extra high</string>
+    <string name="llm_thinking_max">Max</string>
     <string name="llm_api_key">API key</string>
     <string name="llm_api_key_configured">Configured</string>
     <string name="llm_api_key_not_configured">Not configured</string>

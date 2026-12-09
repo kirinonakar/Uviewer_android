@@ -77,8 +77,10 @@ object BackupPreferences {
             require(Regex("#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?").matches(values[key] as String))
         }
         LlmProvider.entries.forEach { provider ->
-            val thinking = values["llm_thinking_${provider.storageKey}"]
-            require(LlmThinkingLevel.entries.any { it.storageKey == thinking && it.isAllowedFor(provider) })
+            val key = "llm_thinking_${provider.storageKey}"
+            // Backups written by older builds stored `disable`; accept it as `none`.
+            val thinking = LlmThinkingLevel.fromStorageKeyOrNull(values[key] as String)
+            require(thinking != null && thinking.isAllowedFor(provider)) { "Invalid setting: $key" }
             require((values["llm_model_${provider.storageKey}"] as String).isNotBlank())
         }
         val presets = JSONArray(values.getValue("llm_prompt_presets") as String)
