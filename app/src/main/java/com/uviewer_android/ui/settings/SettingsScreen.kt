@@ -642,6 +642,7 @@ fun SettingsScreen(
         if (showLlmThinkingDialog) {
             LlmThinkingLevelSelectionDialog(
                 provider = llmProvider,
+                modelName = llmModelName,
                 currentLevel = llmThinkingLevel,
                 onDismiss = { showLlmThinkingDialog = false },
                 onSelect = { level ->
@@ -849,6 +850,7 @@ fun LlmModelNameDialog(
 @Composable
 fun LlmThinkingLevelSelectionDialog(
     provider: LlmProvider,
+    modelName: String,
     currentLevel: LlmThinkingLevel,
     onDismiss: () -> Unit,
     onSelect: (LlmThinkingLevel) -> Unit
@@ -859,7 +861,15 @@ fun LlmThinkingLevelSelectionDialog(
         title = { Text(stringResource(R.string.llm_thinking_level)) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                LlmThinkingLevel.optionsFor(provider).forEach { level ->
+                val selectable = LlmThinkingLevel.optionsFor(provider, modelName)
+                // Keep the stored level visible even when the selected model
+                // does not advertise it, so the current setting is never hidden.
+                val options = if (currentLevel in selectable) {
+                    selectable
+                } else {
+                    (selectable + currentLevel).sortedBy { it.ordinal }
+                }
+                options.forEach { level ->
                     ThemeOptionRow(
                         label = when (level) {
                             LlmThinkingLevel.DEFAULT -> stringResource(R.string.llm_thinking_default)

@@ -156,8 +156,12 @@ class DocumentViewerViewModel(
         _llmState.value = LlmUiState.Loading(text)
         llmJob = viewModelScope.launch {
             try {
-                val response = llmClient.complete(text)
-                _llmState.value = LlmUiState.Success(text, response)
+                val completion = llmClient.complete(text)
+                _llmState.value = LlmUiState.Success(
+                    selectedText = text,
+                    response = completion.text,
+                    thinkingLevelDowngraded = completion.thinkingLevelDowngraded
+                )
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {

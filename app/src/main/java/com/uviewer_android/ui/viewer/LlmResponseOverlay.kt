@@ -103,6 +103,13 @@ fun LlmResponseOverlay(
                     }
 
                     is LlmUiState.Success -> {
+                        if (state.thinkingLevelDowngraded) {
+                            Text(
+                                text = stringResource(R.string.llm_thinking_downgraded),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         MarkdownResponseView(
                             markdown = state.response,
                             modifier = Modifier

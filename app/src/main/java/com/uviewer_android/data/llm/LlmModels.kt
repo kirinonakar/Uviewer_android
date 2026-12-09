@@ -40,10 +40,15 @@ enum class LlmThinkingLevel(val storageKey: String) {
             return fromStorageKeyOrNull(value) ?: DEFAULT
         }
 
-        fun optionsFor(provider: LlmProvider): List<LlmThinkingLevel> {
-            // Every provider shows the full ladder; LlmClient maps a level to
-            // the closest value the provider actually accepts.
-            return entries
+        fun optionsFor(provider: LlmProvider, model: String? = null): List<LlmThinkingLevel> {
+            // Providers whose model list carries no capability metadata show
+            // the full ladder; LlmClient maps a level to the closest value the
+            // provider actually accepts. Google documents its supported levels
+            // per model family, so the picker can hide unusable options.
+            return when (provider) {
+                LlmProvider.GOOGLE -> LlmThinkingMapping.googleOptions(model.orEmpty())
+                else -> entries
+            }
         }
     }
 }

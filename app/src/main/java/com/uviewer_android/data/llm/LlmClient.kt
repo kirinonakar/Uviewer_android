@@ -13,6 +13,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -31,7 +32,13 @@ class LlmClient(
     // the client conversation instead of changing on every request.
     private val openCodeSessionId = UUID.randomUUID().toString()
 
-    suspend fun complete(selectedText: String): String {
+    /** Cached `/api/show` answers; capability discovery runs once per model. */
+    private val ollamaThinkingCache = ConcurrentHashMap<String, OllamaThinkingSupport>()
+
+    /** Reasoning efforts reported by the OpenCode `/models` response. */
+    private val openCodeReasoningEfforts = ConcurrentHashMap<String, List<String>>()
+
+    suspend fun complete(selectedText: String): LlmCompletion {
         require(selectedText.isNotBlank()) { "No text was selected." }
 
         val provider = userPreferencesRepository.llmProvider.value
@@ -73,15 +80,20 @@ class LlmClient(
                 }
             }
             try {
-                send(thinkingLevel)
+                LlmCompletion(send(thinkingLevel))
             } catch (e: IOException) {
-                // A specific model may still reject a thinking option. Retry
-                // once without it so a thinking selection never blocks the
-                // explanation the user asked for.
+                // Retry once without the thinking option so a rejected level
+                // never blocks the explanation. Only errors that name the
+                // thinking option are retried; any other 400/422 keeps its
+                // original error instead of silently running with a different
+                // setting than the user picked.
                 if (thinkingLevel == LlmThinkingLevel.DEFAULT || !e.isRejectedThinkingOption()) {
                     throw e
                 }
-                send(LlmThinkingLevel.DEFAULT)
+                LlmCompletion(
+                    text = send(LlmThinkingLevel.DEFAULT),
+                    thinkingLevelDowngraded = true
+                )
             }
         }
     }
@@ -196,6 +208,16 @@ class LlmClient(
                         .ifBlank { model.optString("model") }
                         .trim()
                     if (id.isNotBlank()) {
+                        // Remember which reasoning efforts this model accepts
+                        // so request building does not have to guess.
+                        model.optJSONObject("capabilities")
+                            ?.optJSONObject("reasoning")
+                            ?.optJSONArray("effort")
+                            ?.let { efforts ->
+                                openCodeReasoningEfforts[id] = (0 until efforts.length())
+                                    .map { efforts.optString(it).trim() }
+                                    .filter { it.isNotEmpty() }
+                            }
                         add(
                             LlmModelOption(
                                 id = id,
@@ -231,29 +253,17 @@ class LlmClient(
             )
 
         // `default` intentionally does not add generationConfig or any
-        // thinking field. Gemini 2.5 uses the legacy budget field, Gemini 3
-        // uses thinkingConfig.thinkingLevel, and Gemma 4 only accepts the
-        // `minimal`/`high` on/off toggle. Google has no `none` value, so it
-        // is sent as the lowest level (`minimal`).
-        if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
-            val generationConfig = JSONObject()
-            val modelKey = model.lowercase(Locale.US).removePrefix("models/")
-            if (modelKey.startsWith("gemini-2.5")) {
-                generationConfig.put("thinkingBudget", googleThinkingBudget(thinkingLevel))
-            } else {
-                generationConfig.put(
-                    "thinkingConfig",
-                    JSONObject().put(
-                        "thinkingLevel",
-                        if (modelKey.startsWith("gemma")) {
-                            gemmaThinkingLevel(thinkingLevel)
-                        } else {
-                            googleThinkingLevel(thinkingLevel)
-                        }
-                    )
-                )
-            }
-            requestJson.put("generationConfig", generationConfig)
+        // thinking field. Gemini 2.5 expects the legacy budget inside
+        // thinkingConfig, Gemini 3/4 expect thinkingConfig.thinkingLevel, and
+        // Gemma only accepts the `minimal`/`high` on/off toggle.
+        LlmThinkingMapping.googleThinkingConfig(model, thinkingLevel)?.let { thinking ->
+            val thinkingConfig = JSONObject()
+            thinking.thinkingLevel?.let { thinkingConfig.put("thinkingLevel", it) }
+            thinking.thinkingBudget?.let { thinkingConfig.put("thinkingBudget", it) }
+            requestJson.put(
+                "generationConfig",
+                JSONObject().put("thinkingConfig", thinkingConfig)
+            )
         }
 
         val googleModel = model.removePrefix("models/")
@@ -304,21 +314,16 @@ class LlmClient(
             )
             .put("stream", false)
 
-        // Ollama calls this field `think`. Do not put it in the body when the
-        // user selected Default; this lets the server/model choose its own
-        // default behavior. Ollama takes model-defined names from /api/show
-        // (`low`/`medium`/`high`/`max`, or e.g. `xhigh`) and only `false`
-        // disables thinking; `minimal` is not a named Ollama level, so it is
-        // sent as `low`.
+        // Ollama calls this field `think` and accepts either a boolean or one
+        // of the effort names the model advertises. Ask `/api/show` for
+        // `thinking.values` instead of assuming every model understands
+        // `low`/`high`; Default omits the field entirely.
         if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
-            requestJson.put(
-                "think",
-                when (thinkingLevel) {
-                    LlmThinkingLevel.NONE -> false
-                    LlmThinkingLevel.MINIMAL -> "low"
-                    else -> thinkingLevel.storageKey
-                }
+            val think = LlmThinkingMapping.ollamaThink(
+                level = thinkingLevel,
+                support = ollamaThinkingSupport(apiKey, model)
             )
+            if (think != null) requestJson.put("think", think)
         }
 
         val request = Request.Builder()
@@ -332,6 +337,39 @@ class LlmClient(
                 ?.optString("content", "")
                 .orEmpty()
                 .requireResponseText()
+        }
+    }
+
+    /**
+     * Reads the model's thinking capabilities once and caches them. A failure
+     * is not fatal: the request still goes out and the requested level is
+     * forwarded, matching the previous behaviour of trusting the model name.
+     */
+    private fun ollamaThinkingSupport(apiKey: String, model: String): OllamaThinkingSupport? {
+        ollamaThinkingCache[model]?.let { return it }
+        return try {
+            val request = Request.Builder()
+                .url("https://ollama.com/api/show")
+                .header("Authorization", "Bearer $apiKey")
+                .post(JSONObject().put("model", model).toString().jsonRequestBody())
+                .build()
+            execute(request) { response ->
+                val values = response.optJSONObject("thinking")
+                    ?.optJSONArray("values")
+                    ?.let { array ->
+                        (0 until array.length())
+                            .map { array.optString(it).trim() }
+                            .filter { it.isNotEmpty() }
+                    }
+                    .orEmpty()
+                val capabilities = response.optJSONArray("capabilities")
+                val supportsThinking = values.isNotEmpty() ||
+                    (0 until (capabilities?.length() ?: 0))
+                        .any { capabilities?.optString(it) == "thinking" }
+                OllamaThinkingSupport(supportsThinking, values)
+            }.also { ollamaThinkingCache[model] = it }
+        } catch (_: IOException) {
+            null
         }
     }
 
@@ -351,7 +389,7 @@ class LlmClient(
             else -> error("Unsupported OpenCode provider")
         }
 
-        return when (openCodeProtocol(apiModel)) {
+        return when (LlmThinkingMapping.openCodeProtocol(apiModel)) {
             OpenCodeProtocol.RESPONSES -> requestOpenCodeResponses(
                 url = "$baseUrl/responses",
                 apiKey = apiKey,
@@ -400,12 +438,14 @@ class LlmClient(
             .put("store", false)
 
         // OpenAI-compatible Responses APIs use reasoning.effort. Default is
-        // deliberately omitted for the same reason as the other providers.
-        if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
-            requestJson.put(
-                "reasoning",
-                JSONObject().put("effort", thinkingLevel.storageKey)
-            )
+        // deliberately omitted, and the effort is only clamped when the model
+        // list reported which values this model supports.
+        val effort = LlmThinkingMapping.openCodeEffort(
+            thinkingLevel,
+            openCodeReasoningEfforts[model].orEmpty()
+        )
+        if (effort != null) {
+            requestJson.put("reasoning", JSONObject().put("effort", effort))
         }
 
         val request = openCodeRequest(url, apiKey, requestJson, sessionId)
@@ -448,8 +488,12 @@ class LlmClient(
             )
             .put("stream", false)
 
-        if (thinkingLevel != LlmThinkingLevel.DEFAULT) {
-            requestJson.put("reasoning_effort", thinkingLevel.storageKey)
+        val effort = LlmThinkingMapping.openCodeEffort(
+            thinkingLevel,
+            openCodeReasoningEfforts[model].orEmpty()
+        )
+        if (effort != null) {
+            requestJson.put("reasoning_effort", effort)
         }
 
         val request = openCodeRequest(url, apiKey, requestJson, sessionId)
@@ -477,22 +521,48 @@ class LlmClient(
     ): String {
         val requestJson = JSONObject()
             .put("model", model)
-            .put("max_tokens", 16384)
             .put("system", systemPrompt)
             .put(
                 "messages",
                 JSONArray().put(JSONObject().put("role", "user").put("content", selectedText))
             )
 
+        val adaptiveThinking = LlmThinkingMapping.usesAdaptiveThinking(model)
+        val thinkingBudget = LlmThinkingMapping.anthropicBudget(thinkingLevel)
+        // `max_tokens` covers the thinking budget and the visible answer, so
+        // leave headroom instead of letting a large budget starve the answer.
+        requestJson.put(
+            "max_tokens",
+            if (adaptiveThinking) {
+                ANTHROPIC_MAX_OUTPUT_TOKENS
+            } else {
+                (ANTHROPIC_BASE_MAX_TOKENS + thinkingBudget)
+                    .coerceAtMost(ANTHROPIC_MAX_OUTPUT_TOKENS)
+            }
+        )
+
         // Anthropic has no `none` effort value; omitting the field disables
         // extended thinking, which is exactly what `none` means here.
         if (thinkingLevel != LlmThinkingLevel.DEFAULT && thinkingLevel != LlmThinkingLevel.NONE) {
-            requestJson.put(
-                "thinking",
-                JSONObject()
-                    .put("type", "enabled")
-                    .put("budget_tokens", anthropicThinkingBudget(thinkingLevel))
-            )
+            if (adaptiveThinking) {
+                // Claude 4.5+ replaced fixed budgets with adaptive thinking
+                // plus an effort hint.
+                requestJson.put("thinking", JSONObject().put("type", "adaptive"))
+                requestJson.put(
+                    "output_config",
+                    JSONObject().put(
+                        "effort",
+                        LlmThinkingMapping.claudeEffort(thinkingLevel)
+                    )
+                )
+            } else {
+                requestJson.put(
+                    "thinking",
+                    JSONObject()
+                        .put("type", "enabled")
+                        .put("budget_tokens", thinkingBudget)
+                )
+            }
         }
 
         val request = openCodeRequest(url, apiKey, requestJson, sessionId)
@@ -551,8 +621,16 @@ class LlmClient(
         }
     }
 
+    /**
+     * Only treat a 400/422 as a rejected thinking option when the provider
+     * says so. Retrying every bad request with `default` silently ignored the
+     * level the user picked.
+     */
     private fun IOException.isRejectedThinkingOption(): Boolean {
-        return this is HttpErrorException && (statusCode == 400 || statusCode == 422)
+        if (this !is HttpErrorException) return false
+        if (statusCode != 400 && statusCode != 422) return false
+        val text = message.orEmpty().lowercase(Locale.US)
+        return THINKING_ERROR_HINTS.any { text.contains(it) }
     }
 
     private fun providerError(body: JSONObject, statusCode: Int): String {
@@ -575,58 +653,6 @@ class LlmClient(
         return result
     }
 
-    private fun googleThinkingBudget(level: LlmThinkingLevel): Int {
-        return when (level) {
-            LlmThinkingLevel.MINIMAL,
-            LlmThinkingLevel.LOW -> 1024
-            LlmThinkingLevel.MEDIUM -> 8192
-            LlmThinkingLevel.HIGH,
-            LlmThinkingLevel.XHIGH,
-            LlmThinkingLevel.MAX -> 24576
-            else -> 0
-        }
-    }
-
-    /**
-     * Google has no way to fully disable thinking on newer models, and it has
-     * no `xhigh`/`max` names, so those clamp to the nearest supported value.
-     */
-    private fun googleThinkingLevel(level: LlmThinkingLevel): String {
-        return when (level) {
-            LlmThinkingLevel.NONE,
-            LlmThinkingLevel.MINIMAL -> "minimal"
-            LlmThinkingLevel.XHIGH,
-            LlmThinkingLevel.MAX -> "high"
-            else -> level.storageKey
-        }
-    }
-
-    /**
-     * Gemma 4 on the Gemini API is an on/off toggle: `minimal` disables
-     * thinking and `high` enables it. Every other name is rejected with
-     * HTTP 400, so all levels clamp to one of those two values.
-     */
-    private fun gemmaThinkingLevel(level: LlmThinkingLevel): String {
-        return when (level) {
-            LlmThinkingLevel.HIGH,
-            LlmThinkingLevel.XHIGH,
-            LlmThinkingLevel.MAX -> "high"
-            else -> "minimal"
-        }
-    }
-
-    private fun anthropicThinkingBudget(level: LlmThinkingLevel): Int {
-        return when (level) {
-            LlmThinkingLevel.MINIMAL -> 1024
-            LlmThinkingLevel.LOW -> 2048
-            LlmThinkingLevel.MEDIUM -> 4096
-            LlmThinkingLevel.HIGH -> 8192
-            LlmThinkingLevel.XHIGH -> 12288
-            LlmThinkingLevel.MAX -> 15000
-            else -> 2048
-        }
-    }
-
     private fun jsonTextValue(value: Any?): String {
         return when (value) {
             is String -> value
@@ -645,20 +671,6 @@ class LlmClient(
             .removePrefix("zen/")
     }
 
-    private fun openCodeProtocol(model: String): OpenCodeProtocol {
-        val normalized = model.lowercase(Locale.US)
-        return when {
-            normalized.startsWith("gpt-") ||
-                normalized.startsWith("grok-") ||
-                normalized.startsWith("muse-") -> OpenCodeProtocol.RESPONSES
-
-            normalized.startsWith("minimax-") ||
-                normalized.startsWith("qwen3.") -> OpenCodeProtocol.MESSAGES
-
-            else -> OpenCodeProtocol.CHAT_COMPLETIONS
-        }
-    }
-
     private fun encodePathSegment(value: String): String {
         return java.net.URLEncoder.encode(value, Charsets.UTF_8.name())
             .replace("+", "%20")
@@ -674,12 +686,6 @@ class LlmClient(
     private fun String.jsonRequestBody() =
         toRequestBody(JSON_MEDIA_TYPE)
 
-    private enum class OpenCodeProtocol {
-        RESPONSES,
-        CHAT_COMPLETIONS,
-        MESSAGES
-    }
-
     private class HttpErrorException(
         val statusCode: Int,
         message: String
@@ -687,6 +693,21 @@ class LlmClient(
 
     private companion object {
         const val MAX_MODEL_PAGES = 10
+
+        /** Headroom for the answer while extended thinking shares `max_tokens`. */
+        const val ANTHROPIC_BASE_MAX_TOKENS = 16_384
+        const val ANTHROPIC_MAX_OUTPUT_TOKENS = 32_000
+
+        /**
+         * Fragments providers use when they reject a thinking option, so a
+         * plain bad request is not mistaken for a rejected level.
+         */
+        val THINKING_ERROR_HINTS = listOf(
+            "thinking",
+            "reasoning",
+            "effort",
+            "budget_tokens"
+        )
 
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -700,6 +721,16 @@ class LlmClient(
         }
     }
 }
+
+/**
+ * Result of an explanation request. [thinkingLevelDowngraded] is set when the
+ * model rejected the requested level and the request was retried with the
+ * provider default, so the UI can tell the user their setting was not used.
+ */
+data class LlmCompletion(
+    val text: String,
+    val thinkingLevelDowngraded: Boolean = false
+)
 
 private fun LlmProvider.displayName(): String {
     return when (this) {

@@ -9,7 +9,9 @@ sealed class LlmUiState {
 
     data class Success(
         val selectedText: String,
-        val response: String
+        val response: String,
+        /** The model rejected the requested level and `default` was used. */
+        val thinkingLevelDowngraded: Boolean = false
     ) : LlmUiState()
 
     data class Error(
