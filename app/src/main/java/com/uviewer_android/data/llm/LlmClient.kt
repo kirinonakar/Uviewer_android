@@ -40,6 +40,7 @@ class LlmClient(
      * reuse each other's answers.
      */
     private val openCodeReasoningEfforts = ConcurrentHashMap<String, List<String>>()
+    private val openCodeReasoningSupport = ConcurrentHashMap<String, Boolean>()
     private val openCodeProtocols = ConcurrentHashMap<String, OpenCodeProtocol>()
     private val openCodeBaseUrls =
         ConcurrentHashMap<String, Map<OpenCodeProtocol, String?>>()
@@ -57,11 +58,6 @@ class LlmClient(
         val thinkingLevel = userPreferencesRepository.getLlmThinkingLevel(provider)
         val systemPrompt = userPreferencesRepository.llmSystemPrompt.value
             .ifBlank { UserPreferencesRepository.DEFAULT_LLM_SYSTEM_PROMPT }
-        // Models that always think cannot honour `none`; the request falls back
-        // to the lowest effort, so the UI can tell the setting was adjusted.
-        val noneUnavailable = thinkingLevel == LlmThinkingLevel.NONE &&
-            (provider == LlmProvider.OPENCODE_GO || provider == LlmProvider.ZEN) &&
-            LlmThinkingMapping.claudeThinkingDisable(model) == ClaudeThinkingDisable.UNSUPPORTED
 
         return withContext(Dispatchers.IO) {
             val send: (LlmThinkingLevel) -> String = { level ->
@@ -93,10 +89,19 @@ class LlmClient(
                     )
                 }
             }
+            val requestedLevel = thinkingLevel.takeIf { it != LlmThinkingLevel.DEFAULT }
             try {
                 LlmCompletion(
                     text = send(thinkingLevel),
-                    thinkingLevelDowngraded = noneUnavailable
+                    requestedThinkingLevel = requestedLevel,
+                    // Report what was really sent so the UI can name the level
+                    // instead of guessing that "the closest one" was used.
+                    appliedThinkingLevel = appliedThinkingLevel(
+                        provider = provider,
+                        apiKey = apiKey,
+                        model = model,
+                        level = thinkingLevel
+                    )
                 )
             } catch (e: IOException) {
                 // Retry once without the thinking option so a rejected level
@@ -109,7 +114,8 @@ class LlmClient(
                 }
                 LlmCompletion(
                     text = send(LlmThinkingLevel.DEFAULT),
-                    thinkingLevelDowngraded = true
+                    requestedThinkingLevel = requestedLevel,
+                    appliedThinkingLevel = null
                 )
             }
         }
@@ -203,13 +209,44 @@ class LlmClient(
         provider: LlmProvider,
         apiKey: String?
     ): List<LlmModelOption> {
-        val baseUrl = when (provider) {
-            LlmProvider.OPENCODE_GO -> "https://opencode.ai/zen/go/v1"
-            LlmProvider.ZEN -> "https://opencode.ai/zen/v1"
+        var failure: IOException? = null
+        for (url in openCodeModelListUrls(provider)) {
+            try {
+                return fetchOpenCodeModels(provider, url, apiKey)
+            } catch (e: IOException) {
+                failure = e
+            }
+        }
+        throw failure ?: IOException("OpenCode returned no models.")
+    }
+
+    /**
+     * The inference endpoints document `api`/`capabilities`; the older Zen
+     * paths stay as a fallback for accounts that still use them.
+     */
+    private fun openCodeModelListUrls(provider: LlmProvider): List<String> {
+        return when (provider) {
+            LlmProvider.OPENCODE_GO -> listOf(
+                "https://opencode.ai/inference/go/v1/models",
+                "https://opencode.ai/zen/go/v1/models"
+            )
+
+            LlmProvider.ZEN -> listOf(
+                "https://opencode.ai/inference/v1/models",
+                "https://opencode.ai/zen/v1/models"
+            )
+
             else -> error("Unsupported OpenCode provider")
         }
+    }
+
+    private fun fetchOpenCodeModels(
+        provider: LlmProvider,
+        url: String,
+        apiKey: String?
+    ): List<LlmModelOption> {
         val builder = Request.Builder()
-            .url("$baseUrl/models")
+            .url(url)
             .header("x-opencode-session", openCodeSessionId)
         if (apiKey != null) builder.header("Authorization", "Bearer $apiKey")
         val request = builder.get().build()
@@ -252,14 +289,17 @@ class LlmClient(
         model: JSONObject
     ) {
         val key = openCodeCacheKey(provider, modelId)
-        model.optJSONObject("capabilities")
-            ?.optJSONObject("reasoning")
-            ?.optJSONArray("effort")
-            ?.let { efforts ->
-                openCodeReasoningEfforts[key] = (0 until efforts.length())
-                    .map { efforts.optString(it).trim() }
-                    .filter { it.isNotEmpty() }
-            }
+        val reasoning = model.optJSONObject("capabilities")?.optJSONObject("reasoning")
+        reasoning?.optJSONArray("effort")?.let { efforts ->
+            openCodeReasoningEfforts[key] = (0 until efforts.length())
+                .map { efforts.optString(it).trim() }
+                .filter { it.isNotEmpty() }
+        }
+        // `supported: false` is different from "no metadata": the field has to
+        // be omitted instead of forwarding the user's level.
+        if (reasoning != null && reasoning.has("supported")) {
+            openCodeReasoningSupport[key] = reasoning.optBoolean("supported")
+        }
 
         val api = model.optJSONObject("api") ?: return
         val baseUrls = mutableMapOf<OpenCodeProtocol, String?>()
@@ -462,6 +502,49 @@ class LlmClient(
         runCatching { listOpenCodeModels(provider, apiKey) }
     }
 
+    /**
+     * Reports the level the request will actually use so the UI can name it
+     * instead of guessing that the closest supported value was picked.
+     */
+    private fun appliedThinkingLevel(
+        provider: LlmProvider,
+        apiKey: String?,
+        model: String,
+        level: LlmThinkingLevel
+    ): LlmThinkingLevel? {
+        return when (provider) {
+            LlmProvider.GOOGLE -> LlmThinkingMapping.googleAppliedLevel(model, level)
+
+            LlmProvider.OLLAMA_CLOUD -> LlmThinkingMapping.ollamaAppliedLevel(
+                level,
+                ollamaThinkingSupport(requireNotNull(apiKey), model)
+            )
+
+            LlmProvider.OPENCODE_GO,
+            LlmProvider.ZEN -> {
+                val apiModel = normalizeOpenCodeModel(model)
+                val key = openCodeCacheKey(provider, apiModel)
+                val protocol = openCodeProtocols[key]
+                    ?: LlmThinkingMapping.openCodeProtocol(apiModel)
+                when (protocol) {
+                    OpenCodeProtocol.MESSAGES ->
+                        LlmThinkingMapping.claudeAppliedLevel(apiModel, level)
+
+                    OpenCodeProtocol.GENERATE_CONTENT ->
+                        LlmThinkingMapping.googleAppliedLevel(apiModel, level)
+
+                    OpenCodeProtocol.RESPONSES,
+                    OpenCodeProtocol.CHAT_COMPLETIONS ->
+                        LlmThinkingMapping.openCodeAppliedLevel(
+                            level = level,
+                            supportedValues = openCodeReasoningEfforts[key].orEmpty(),
+                            reasoningSupported = openCodeReasoningSupport[key]
+                        )
+                }
+            }
+        }
+    }
+
     private fun requestOpenCode(
         provider: LlmProvider,
         apiKey: String?,
@@ -480,11 +563,12 @@ class LlmClient(
         // provider base URL when the metadata is unavailable.
         val baseUrl = openCodeBaseUrls[metadataKey]?.get(protocol)
             ?: if (protocol == OpenCodeProtocol.GENERATE_CONTENT) {
-                OPENCODE_GENERATE_CONTENT_BASE_URL
+                generateContentBaseUrl(provider)
             } else {
                 defaultOpenCodeBaseUrl(provider)
             }
         val reasoningEfforts = openCodeReasoningEfforts[metadataKey].orEmpty()
+        val reasoningSupported = openCodeReasoningSupport[metadataKey]
 
         return when (protocol) {
             OpenCodeProtocol.RESPONSES -> requestOpenCodeResponses(
@@ -495,6 +579,7 @@ class LlmClient(
                 systemPrompt = systemPrompt,
                 selectedText = selectedText,
                 reasoningEfforts = reasoningEfforts,
+                reasoningSupported = reasoningSupported,
                 sessionId = sessionId
             )
 
@@ -506,6 +591,7 @@ class LlmClient(
                 systemPrompt = systemPrompt,
                 selectedText = selectedText,
                 reasoningEfforts = reasoningEfforts,
+                reasoningSupported = reasoningSupported,
                 sessionId = sessionId
             )
 
@@ -516,12 +602,12 @@ class LlmClient(
                 thinkingLevel = thinkingLevel,
                 systemPrompt = systemPrompt,
                 selectedText = selectedText,
+                reasoningSupported = reasoningSupported,
                 sessionId = sessionId
             )
 
             OpenCodeProtocol.GENERATE_CONTENT -> requestOpenCodeGenerateContent(
-                url = "$baseUrl/v1beta/models/" +
-                    "${encodePathSegment(apiModel)}:generateContent",
+                url = generateContentUrl(baseUrl, apiModel),
                 apiKey = apiKey,
                 model = apiModel,
                 thinkingLevel = thinkingLevel,
@@ -540,6 +626,22 @@ class LlmClient(
         }
     }
 
+    /** Gemini's native endpoint differs between OpenCode Go and Zen. */
+    private fun generateContentBaseUrl(provider: LlmProvider): String {
+        return when (provider) {
+            LlmProvider.OPENCODE_GO -> "https://opencode.ai/inference/go/google"
+            LlmProvider.ZEN -> "https://opencode.ai/inference/google"
+            else -> "https://opencode.ai/inference/google"
+        }
+    }
+
+    /** Avoids doubling `/v1beta` when the metadata base URL already has it. */
+    private fun generateContentUrl(baseUrl: String, model: String): String {
+        val trimmed = baseUrl.trimEnd('/')
+        val prefix = if (trimmed.endsWith("/v1beta")) trimmed else "$trimmed/v1beta"
+        return "$prefix/models/${encodePathSegment(model)}:generateContent"
+    }
+
     private fun requestOpenCodeResponses(
         url: String,
         apiKey: String?,
@@ -548,6 +650,7 @@ class LlmClient(
         systemPrompt: String,
         selectedText: String,
         reasoningEfforts: List<String>,
+        reasoningSupported: Boolean?,
         sessionId: String?
     ): String {
         val requestJson = JSONObject()
@@ -559,7 +662,11 @@ class LlmClient(
         // OpenAI-compatible Responses APIs use reasoning.effort. Default is
         // deliberately omitted, and the effort is only clamped when the model
         // list reported which values this model supports.
-        val effort = LlmThinkingMapping.openCodeEffort(thinkingLevel, reasoningEfforts)
+        val effort = LlmThinkingMapping.openCodeEffort(
+            thinkingLevel,
+            reasoningEfforts,
+            reasoningSupported
+        )
         if (effort != null) {
             requestJson.put("reasoning", JSONObject().put("effort", effort))
         }
@@ -593,6 +700,7 @@ class LlmClient(
         systemPrompt: String,
         selectedText: String,
         reasoningEfforts: List<String>,
+        reasoningSupported: Boolean?,
         sessionId: String?
     ): String {
         val requestJson = JSONObject()
@@ -605,7 +713,11 @@ class LlmClient(
             )
             .put("stream", false)
 
-        val effort = LlmThinkingMapping.openCodeEffort(thinkingLevel, reasoningEfforts)
+        val effort = LlmThinkingMapping.openCodeEffort(
+            thinkingLevel,
+            reasoningEfforts,
+            reasoningSupported
+        )
         if (effort != null) {
             requestJson.put("reasoning_effort", effort)
         }
@@ -631,6 +743,7 @@ class LlmClient(
         thinkingLevel: LlmThinkingLevel,
         systemPrompt: String,
         selectedText: String,
+        reasoningSupported: Boolean?,
         sessionId: String?
     ): String {
         val requestJson = JSONObject()
@@ -657,7 +770,10 @@ class LlmClient(
             }
         )
 
-        if (adaptiveThinking) {
+        // The model list can state that this model does not reason at all;
+        // in that case the thinking field must be omitted.
+        val thinkingSupported = reasoningSupported != false
+        if (adaptiveThinking && thinkingSupported) {
             when {
                 thinkingEnabled -> {
                     // Claude 4.6+ replaced fixed budgets with adaptive thinking
@@ -694,7 +810,7 @@ class LlmClient(
 
                 else -> Unit
             }
-        } else if (thinkingEnabled) {
+        } else if (thinkingEnabled && thinkingSupported) {
             // Anthropic has no `none` effort value; omitting the field
             // disables extended thinking on the models that predate adaptive
             // thinking, which is exactly what `none` means here.
@@ -858,9 +974,6 @@ class LlmClient(
         /** How long a failed OpenCode metadata lookup waits before retrying. */
         const val OPENCODE_METADATA_RETRY_MS = 5 * 60 * 1000L
 
-        /** Native Gemini endpoint used when the model list has no base URL. */
-        const val OPENCODE_GENERATE_CONTENT_BASE_URL = "https://opencode.ai/inference/google"
-
         /**
          * Fragments providers use when they reject a thinking option, so a
          * plain bad request is not mistaken for a rejected level.
@@ -886,15 +999,17 @@ class LlmClient(
 }
 
 /**
- * Result of an explanation request. [thinkingLevelDowngraded] is set when the
- * requested level could not be used: either the model rejected it and the
- * request was retried with the provider default, or the model cannot disable
- * thinking at all and the lowest effort was used instead. The UI uses it to
- * tell the user their setting was adjusted.
+ * Result of an explanation request.
+ *
+ * [requestedThinkingLevel] is the level the user picked (`null` for `default`)
+ * and [appliedThinkingLevel] is the level the payload actually used (`null`
+ * when the parameter was omitted). The UI compares them and names the level
+ * that ran, which is accurate both for clamps and for a retry with `default`.
  */
 data class LlmCompletion(
     val text: String,
-    val thinkingLevelDowngraded: Boolean = false
+    val requestedThinkingLevel: LlmThinkingLevel? = null,
+    val appliedThinkingLevel: LlmThinkingLevel? = null
 )
 
 private fun LlmProvider.displayName(): String {

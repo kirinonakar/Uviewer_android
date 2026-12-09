@@ -255,4 +255,67 @@ class LlmThinkingMappingTest {
         assertFalse(LlmThinkingLevel.NONE in LlmThinkingMapping.openCodeOptions("claude-opus-5-5"))
         assertTrue(LlmThinkingLevel.NONE in LlmThinkingMapping.openCodeOptions("claude-opus-4-6"))
     }
+
+    @Test
+    fun claudeIntegerVersionsUseAdaptiveThinking() {
+        assertTrue(LlmThinkingMapping.usesAdaptiveThinking("claude-opus-5"))
+        assertTrue(LlmThinkingMapping.usesAdaptiveThinking("claude-sonnet-5"))
+        assertTrue(LlmThinkingMapping.usesAdaptiveThinking("claude-fable-5"))
+        assertTrue(LlmThinkingMapping.usesAdaptiveThinking("claude-mythos-5"))
+        assertEquals("xhigh", LlmThinkingMapping.claudeEffort("claude-opus-5", LlmThinkingLevel.XHIGH))
+        assertEquals("max", LlmThinkingMapping.claudeEffort("claude-sonnet-5", LlmThinkingLevel.MAX))
+    }
+
+    @Test
+    fun appliedLevelsReportWhatWasActuallySent() {
+        assertNull(LlmThinkingMapping.googleAppliedLevel("gemini-4-hydrogen", LlmThinkingLevel.DEFAULT))
+        assertEquals(
+            LlmThinkingLevel.LOW,
+            LlmThinkingMapping.googleAppliedLevel("gemini-4-carbon", LlmThinkingLevel.MINIMAL)
+        )
+        assertEquals(
+            LlmThinkingLevel.XHIGH,
+            LlmThinkingMapping.googleAppliedLevel("gemini-4-hydrogen", LlmThinkingLevel.MAX)
+        )
+        assertEquals(
+            LlmThinkingLevel.HIGH,
+            LlmThinkingMapping.ollamaAppliedLevel(
+                LlmThinkingLevel.MAX,
+                OllamaThinkingSupport(true, listOf("low", "medium", "high"))
+            )
+        )
+        assertNull(
+            LlmThinkingMapping.ollamaAppliedLevel(
+                LlmThinkingLevel.HIGH,
+                OllamaThinkingSupport(false)
+            )
+        )
+        assertEquals(
+            LlmThinkingLevel.NONE,
+            LlmThinkingMapping.claudeAppliedLevel("claude-opus-4-6", LlmThinkingLevel.NONE)
+        )
+        assertEquals(
+            LlmThinkingLevel.LOW,
+            LlmThinkingMapping.claudeAppliedLevel("claude-opus-5-5", LlmThinkingLevel.NONE)
+        )
+    }
+
+    @Test
+    fun openCodeEffortSkipsModelsWithoutReasoning() {
+        assertNull(
+            LlmThinkingMapping.openCodeEffort(
+                LlmThinkingLevel.HIGH,
+                listOf("low", "medium", "high"),
+                reasoningSupported = false
+            )
+        )
+        assertEquals(
+            "high",
+            LlmThinkingMapping.openCodeEffort(
+                LlmThinkingLevel.HIGH,
+                listOf("low", "medium", "high"),
+                reasoningSupported = true
+            )
+        )
+    }
 }

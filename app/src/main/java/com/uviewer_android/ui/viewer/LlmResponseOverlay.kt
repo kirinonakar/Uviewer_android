@@ -34,6 +34,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.uviewer_android.R
+import com.uviewer_android.data.llm.LlmThinkingLevel
 import java.util.Locale
 
 @Composable
@@ -103,9 +104,27 @@ fun LlmResponseOverlay(
                     }
 
                     is LlmUiState.Success -> {
-                        if (state.thinkingLevelDowngraded) {
+                        val requestedLevel = state.requestedThinkingLevel
+                        val appliedLevel = state.appliedThinkingLevel
+                        // Name the level that actually ran; "default" is not
+                        // necessarily the closest supported value.
+                        if (requestedLevel != null && requestedLevel != appliedLevel) {
+                            val appliedLabel = when (appliedLevel) {
+                                LlmThinkingLevel.NONE -> stringResource(R.string.llm_thinking_none)
+                                LlmThinkingLevel.MINIMAL -> stringResource(R.string.llm_thinking_minimal)
+                                LlmThinkingLevel.LOW -> stringResource(R.string.llm_thinking_low)
+                                LlmThinkingLevel.MEDIUM -> stringResource(R.string.llm_thinking_medium)
+                                LlmThinkingLevel.HIGH -> stringResource(R.string.llm_thinking_high)
+                                LlmThinkingLevel.XHIGH -> stringResource(R.string.llm_thinking_xhigh)
+                                LlmThinkingLevel.MAX -> stringResource(R.string.llm_thinking_max)
+                                else -> stringResource(R.string.llm_thinking_default)
+                            }
                             Text(
-                                text = stringResource(R.string.llm_thinking_downgraded),
+                                text = if (appliedLevel != null) {
+                                    stringResource(R.string.llm_thinking_applied, appliedLabel)
+                                } else {
+                                    stringResource(R.string.llm_thinking_applied_default)
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

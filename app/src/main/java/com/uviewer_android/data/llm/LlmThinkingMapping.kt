@@ -85,8 +85,11 @@ internal object LlmThinkingMapping {
         OpenCodeProtocol.CHAT_COMPLETIONS
     )
 
-    /** `claude-opus-4-5`, `claude-sonnet-4.6`, `claude-3-7-sonnet`, ... */
-    private val CLAUDE_VERSION = Regex("""claude[^0-9]*(\d+)[.-](\d+)""")
+    /**
+     * `claude-opus-4-5`, `claude-sonnet-4.6`, `claude-3-7-sonnet`, but also
+     * integer versions such as `claude-opus-5`; the minor part is optional.
+     */
+    private val CLAUDE_VERSION = Regex("""claude[^0-9]*(\d+)(?:[.-](\d+))?""")
 
     fun closestSupported(
         requested: LlmThinkingLevel,
@@ -205,7 +208,8 @@ internal object LlmThinkingMapping {
     private fun claudeVersion(model: String): Pair<Int, Int>? {
         val match = CLAUDE_VERSION.find(model.lowercase(Locale.US)) ?: return null
         val major = match.groupValues[1].toIntOrNull() ?: return null
-        val minor = match.groupValues[2].toIntOrNull() ?: return null
+        // `claude-opus-5` has no minor part; treat it as x.0.
+        val minor = match.groupValues.getOrNull(2)?.toIntOrNull() ?: 0
         return major to minor
     }
 
@@ -318,8 +322,15 @@ internal object LlmThinkingMapping {
      * clamped when the model list reported its supported efforts; otherwise
      * the requested level is forwarded unchanged.
      */
-    fun openCodeEffort(level: LlmThinkingLevel, supportedValues: List<String>): String? {
+    fun openCodeEffort(
+        level: LlmThinkingLevel,
+        supportedValues: List<String>,
+        reasoningSupported: Boolean? = null
+    ): String? {
         if (level == LlmThinkingLevel.DEFAULT) return null
+        // The model list says this model does not reason at all, so the field
+        // must be omitted instead of sending a level it will ignore.
+        if (reasoningSupported == false) return null
         if (supportedValues.isEmpty()) return level.storageKey
         if (supportedValues.contains(level.storageKey)) return level.storageKey
         // Thinking cannot be disabled on this model, so leave the field out
@@ -327,6 +338,63 @@ internal object LlmThinkingMapping {
         if (level == LlmThinkingLevel.NONE) return null
         val named = supportedValues.mapNotNull { LlmThinkingLevel.fromStorageKeyOrNull(it) }
         return if (named.isEmpty()) supportedValues.first() else closestSupported(level, named).storageKey
+    }
+
+    /** Level actually sent for a Google request, or `null` when omitted. */
+    fun googleAppliedLevel(model: String, level: LlmThinkingLevel): LlmThinkingLevel? {
+        val config = googleThinkingConfig(model, level) ?: return null
+        config.thinkingLevel?.let { name ->
+            return LlmThinkingLevel.fromStorageKeyOrNull(name) ?: level
+        }
+        val budget = config.thinkingBudget ?: return level
+        return when {
+            budget <= 0 -> LlmThinkingLevel.NONE
+            budget <= 128 -> LlmThinkingLevel.MINIMAL
+            budget <= 1024 ->
+                if (level == LlmThinkingLevel.MINIMAL) LlmThinkingLevel.MINIMAL else LlmThinkingLevel.LOW
+
+            budget <= 8192 -> LlmThinkingLevel.MEDIUM
+            else -> LlmThinkingLevel.HIGH
+        }
+    }
+
+    /** Level actually sent to Ollama, or `null` when the field is omitted. */
+    fun ollamaAppliedLevel(
+        level: LlmThinkingLevel,
+        support: OllamaThinkingSupport?
+    ): LlmThinkingLevel? {
+        return when (val value = ollamaThink(level, support)) {
+            null -> null
+            is Boolean -> if (value) level else LlmThinkingLevel.NONE
+            is String -> LlmThinkingLevel.fromStorageKeyOrNull(value) ?: level
+            else -> level
+        }
+    }
+
+    /** Level actually sent for an OpenAI-style OpenCode request. */
+    fun openCodeAppliedLevel(
+        level: LlmThinkingLevel,
+        supportedValues: List<String>,
+        reasoningSupported: Boolean?
+    ): LlmThinkingLevel? {
+        val effort = openCodeEffort(level, supportedValues, reasoningSupported) ?: return null
+        return LlmThinkingLevel.fromStorageKeyOrNull(effort) ?: level
+    }
+
+    /** Level actually sent for a Claude Messages request. */
+    fun claudeAppliedLevel(model: String, level: LlmThinkingLevel): LlmThinkingLevel? {
+        if (level == LlmThinkingLevel.DEFAULT) return null
+        if (!usesAdaptiveThinking(model)) {
+            // Models that predate adaptive thinking disable it by omission.
+            return if (level == LlmThinkingLevel.NONE) null else level
+        }
+        if (level == LlmThinkingLevel.NONE) {
+            return when (claudeThinkingDisable(model)) {
+                ClaudeThinkingDisable.UNSUPPORTED -> LlmThinkingLevel.LOW
+                else -> LlmThinkingLevel.NONE
+            }
+        }
+        return LlmThinkingLevel.fromStorageKeyOrNull(claudeEffort(model, level)) ?: level
     }
 
     /**

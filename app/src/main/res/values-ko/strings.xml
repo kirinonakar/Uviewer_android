@@ -89,7 +89,8 @@
     <string name="llm_thinking_high">높음</string>
     <string name="llm_thinking_xhigh">매우 높음</string>
     <string name="llm_thinking_max">최대</string>
-    <string name="llm_thinking_downgraded">선택한 thinking level을 이 모델이 지원하지 않아 가장 가까운 지원 값으로 실행했습니다.</string>
+    <string name="llm_thinking_applied">선택한 thinking level을 사용할 수 없어 “%1$s” 단계로 실행했습니다.</string>
+    <string name="llm_thinking_applied_default">선택한 thinking level을 사용할 수 없어 제공자의 기본값으로 실행했습니다.</string>
     <string name="llm_api_key">API 키</string>
     <string name="llm_api_key_configured">설정됨</string>
     <string name="llm_api_key_not_configured">설정되지 않음</string>

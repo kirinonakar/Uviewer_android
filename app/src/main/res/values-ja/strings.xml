@@ -89,7 +89,8 @@
     <string name="llm_thinking_high">高</string>
     <string name="llm_thinking_xhigh">極高</string>
     <string name="llm_thinking_max">最大</string>
-    <string name="llm_thinking_downgraded">選択した thinking level はこのモデルで利用できないため、最も近い対応値で実行しました。</string>
+    <string name="llm_thinking_applied">選択した thinking level はこのモデルで利用できないため、「%1$s」で実行しました。</string>
+    <string name="llm_thinking_applied_default">選択した thinking level はこのモデルで利用できないため、プロバイダーの既定値で実行しました。</string>
     <string name="llm_api_key">APIキー</string>
     <string name="llm_api_key_configured">設定済み</string>
     <string name="llm_api_key_not_configured">未設定</string>

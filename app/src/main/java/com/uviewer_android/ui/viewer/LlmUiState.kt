@@ -1,5 +1,7 @@
 package com.uviewer_android.ui.viewer
 
+import com.uviewer_android.data.llm.LlmThinkingLevel
+
 sealed class LlmUiState {
     data object Idle : LlmUiState()
 
@@ -10,8 +12,10 @@ sealed class LlmUiState {
     data class Success(
         val selectedText: String,
         val response: String,
-        /** The model rejected the requested level and `default` was used. */
-        val thinkingLevelDowngraded: Boolean = false
+        /** Level the user picked, or null for `default`. */
+        val requestedThinkingLevel: LlmThinkingLevel? = null,
+        /** Level actually used, or null when the parameter was omitted. */
+        val appliedThinkingLevel: LlmThinkingLevel? = null
     ) : LlmUiState()
 
     data class Error(

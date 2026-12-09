@@ -89,7 +89,8 @@
     <string name="llm_thinking_high">High</string>
     <string name="llm_thinking_xhigh">Extra high</string>
     <string name="llm_thinking_max">Max</string>
-    <string name="llm_thinking_downgraded">The selected thinking level is not available for this model, so the closest supported level was used.</string>
+    <string name="llm_thinking_applied">The selected thinking level is unavailable for this model, so the “%1$s” level was used.</string>
+    <string name="llm_thinking_applied_default">The selected thinking level is unavailable for this model, so the provider default was used.</string>
     <string name="llm_api_key">API key</string>
     <string name="llm_api_key_configured">Configured</string>
     <string name="llm_api_key_not_configured">Not configured</string>

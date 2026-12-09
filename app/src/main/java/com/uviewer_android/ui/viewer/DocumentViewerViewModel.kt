@@ -160,7 +160,8 @@ class DocumentViewerViewModel(
                 _llmState.value = LlmUiState.Success(
                     selectedText = text,
                     response = completion.text,
-                    thinkingLevelDowngraded = completion.thinkingLevelDowngraded
+                    requestedThinkingLevel = completion.requestedThinkingLevel,
+                    appliedThinkingLevel = completion.appliedThinkingLevel
                 )
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
