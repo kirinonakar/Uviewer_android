@@ -1,6 +1,7 @@
 package com.uviewer_android.data.llm
 
 import java.util.Locale
+import kotlin.math.abs
 
 /** What should be sent inside Google's `generationConfig.thinkingConfig`. */
 internal data class GoogleThinkingConfig(
@@ -42,10 +43,23 @@ internal object LlmThinkingMapping {
     )
     private val LOW_TO_XHIGH = LOW_TO_HIGH + LlmThinkingLevel.XHIGH
     private val MINIMAL_TO_HIGH = listOf(LlmThinkingLevel.MINIMAL) + LOW_TO_HIGH
+    private val MINIMAL_AND_HIGH = listOf(
+        LlmThinkingLevel.MINIMAL,
+        LlmThinkingLevel.HIGH
+    )
+    private val MINIMAL_MEDIUM_HIGH = listOf(
+        LlmThinkingLevel.MINIMAL,
+        LlmThinkingLevel.MEDIUM,
+        LlmThinkingLevel.HIGH
+    )
     private val LOW_AND_HIGH = listOf(
         LlmThinkingLevel.LOW,
         LlmThinkingLevel.HIGH
     )
+
+    /** Claude 4.7/4.8 add `xhigh`; 5.x adds `max` on top of it. */
+    private val CLAUDE_XHIGH_EFFORTS = LOW_TO_XHIGH
+    private val CLAUDE_FULL_EFFORTS = LOW_TO_XHIGH + LlmThinkingLevel.MAX
 
     /** `claude-opus-4-5`, `claude-sonnet-4.6`, `claude-3-7-sonnet`, ... */
     private val CLAUDE_VERSION = Regex("""claude[^0-9]*(\d+)[.-](\d+)""")
@@ -55,7 +69,12 @@ internal object LlmThinkingMapping {
         supported: Collection<LlmThinkingLevel>
     ): LlmThinkingLevel {
         val ordered = supported.distinct().sortedBy { it.ordinal }
-        return ordered.lastOrNull { it.ordinal <= requested.ordinal } ?: ordered.first()
+        if (ordered.isEmpty()) return requested
+        // Closest by distance; a tie resolves to the lower level so an
+        // unsupported request never silently escalates.
+        return ordered.minWith(
+            compareBy({ abs(it.ordinal - requested.ordinal) }, { it.ordinal })
+        )
     }
 
     /**
@@ -109,49 +128,61 @@ internal object LlmThinkingMapping {
      */
     fun ollamaThink(level: LlmThinkingLevel, support: OllamaThinkingSupport?): Any? {
         if (level == LlmThinkingLevel.DEFAULT) return null
-        // Capability discovery failed: forward the requested name instead of
-        // silently rewriting it, and let the server decide.
-        val capabilities = support ?: OllamaThinkingSupport(
-            supported = true,
-            values = LOW_TO_HIGH.map { it.storageKey }
-        )
-        if (!capabilities.supported) return null
-        if (capabilities.values.isEmpty()) {
+        if (support == null) {
+            // Capability discovery failed: forward the requested value and let
+            // the server decide instead of clamping to a guessed range.
+            return if (level == LlmThinkingLevel.NONE) false else level.storageKey
+        }
+        if (!support.supported) return null
+        if (support.values.isEmpty()) {
             // The model only exposes an on/off switch.
             return level != LlmThinkingLevel.NONE
         }
-        if (capabilities.values.contains(level.storageKey)) return level.storageKey
+        if (support.values.contains(level.storageKey)) return level.storageKey
         if (level == LlmThinkingLevel.NONE) return false
-        val named = capabilities.values.mapNotNull { LlmThinkingLevel.fromStorageKeyOrNull(it) }
+        val named = support.values.mapNotNull { LlmThinkingLevel.fromStorageKeyOrNull(it) }
         return if (named.isEmpty()) {
-            capabilities.values.first()
+            support.values.first()
         } else {
             closestSupported(level, named).storageKey
         }
     }
 
-    /** Claude 4.5+ replaced fixed thinking budgets with adaptive thinking. */
+    /** Claude replaced fixed thinking budgets with adaptive thinking in 4.6. */
     fun usesAdaptiveThinking(model: String): Boolean {
-        val match = CLAUDE_VERSION.find(model.lowercase(Locale.US)) ?: return false
-        val major = match.groupValues[1].toIntOrNull() ?: return false
-        val minor = match.groupValues[2].toIntOrNull() ?: return false
-        return major > 4 || (major == 4 && minor >= 5)
+        val (major, minor) = claudeVersion(model) ?: return false
+        return major > 4 || (major == 4 && minor >= 6)
     }
 
-    fun claudeEffort(level: LlmThinkingLevel): String {
-        return when (level) {
-            LlmThinkingLevel.MINIMAL,
-            LlmThinkingLevel.LOW -> "low"
-
-            LlmThinkingLevel.MEDIUM -> "medium"
-
-            LlmThinkingLevel.HIGH,
-            LlmThinkingLevel.XHIGH -> "high"
-
-            LlmThinkingLevel.MAX -> "max"
-
-            else -> "high"
+    /**
+     * Effort hint for adaptive thinking. `xhigh` and `max` are only sent to
+     * models whose documented range includes them.
+     */
+    fun claudeEffort(model: String, level: LlmThinkingLevel): String {
+        val requested = when (level) {
+            LlmThinkingLevel.MINIMAL -> LlmThinkingLevel.LOW
+            else -> level
         }
+        val supported = claudeSupportedEfforts(model) ?: return requested.storageKey
+        return closestSupported(requested, supported).storageKey
+    }
+
+    /** `null` when the model's effort range is not known. */
+    private fun claudeSupportedEfforts(model: String): List<LlmThinkingLevel>? {
+        val (major, minor) = claudeVersion(model) ?: return null
+        return when {
+            major >= 5 -> CLAUDE_FULL_EFFORTS
+            major == 4 && minor >= 7 -> CLAUDE_XHIGH_EFFORTS
+            major == 4 && minor >= 6 -> LOW_TO_HIGH
+            else -> null
+        }
+    }
+
+    private fun claudeVersion(model: String): Pair<Int, Int>? {
+        val match = CLAUDE_VERSION.find(model.lowercase(Locale.US)) ?: return null
+        val major = match.groupValues[1].toIntOrNull() ?: return null
+        val minor = match.groupValues[2].toIntOrNull() ?: return null
+        return major to minor
     }
 
     /** Budget for providers that still require `thinking.budget_tokens`. */
@@ -167,6 +198,12 @@ internal object LlmThinkingMapping {
         }
     }
 
+    /**
+     * Models whose protocol is not known from the model list. This is only a
+     * fallback; the `api` field of the OpenCode model entry wins whenever it
+     * is available, because prefixes cannot tell e.g. Qwen3.8 Max (chat) from
+     * Qwen3.8 Flash (messages).
+     */
     fun openCodeProtocol(model: String): OpenCodeProtocol {
         val normalized = model.lowercase(Locale.US)
         return when {
@@ -181,6 +218,30 @@ internal object LlmThinkingMapping {
                 normalized.startsWith("qwen3.") -> OpenCodeProtocol.MESSAGES
 
             else -> OpenCodeProtocol.CHAT_COMPLETIONS
+        }
+    }
+
+    /**
+     * Maps the `api` field of an OpenCode model entry onto a protocol this
+     * client can speak. Returns `null` for values it does not recognise.
+     */
+    fun openCodeProtocolFromApi(api: String?): OpenCodeProtocol? {
+        val normalized = api
+            ?.lowercase(Locale.US)
+            ?.filter { it.isLetterOrDigit() }
+            .orEmpty()
+        return when {
+            normalized.isEmpty() -> null
+            normalized.contains("responses") -> OpenCodeProtocol.RESPONSES
+            normalized.contains("messages") -> OpenCodeProtocol.MESSAGES
+            normalized.contains("chat") -> OpenCodeProtocol.CHAT_COMPLETIONS
+            normalized.contains("completion") -> OpenCodeProtocol.CHAT_COMPLETIONS
+            // Gemini's native generateContent has no dedicated path here, so
+            // the gateway's OpenAI-compatible endpoint is used instead.
+            normalized.contains("generatecontent") ||
+                normalized.contains("generativeai") -> OpenCodeProtocol.CHAT_COMPLETIONS
+
+            else -> null
         }
     }
 
@@ -210,13 +271,28 @@ internal object LlmThinkingMapping {
             key.startsWith("gemini-4-neon") ||
                 key.startsWith("gemini-4-hydrogen") -> LOW_TO_XHIGH
 
-            key.startsWith("gemini-4") -> LOW_TO_HIGH
+            // Only the documented Gemini 4 models are clamped; a new family
+            // member keeps whatever level the user picked.
+            key.startsWith("gemini-4-carbon") ||
+                key.startsWith("gemini-4-argon") -> LOW_TO_HIGH
 
             key.startsWith("gemini-3.8") ||
                 key.startsWith("gemini-3.7") -> LOW_TO_HIGH
 
             key.startsWith("gemini-3.6") ||
                 key.startsWith("gemini-3.5") -> MINIMAL_TO_HIGH
+
+            // The image variant only exposes an on/off style pair, so it has
+            // to be matched before the plain Flash-Lite entry below.
+            key.startsWith("gemini-3.1-flash-lite-image") -> MINIMAL_AND_HIGH
+
+            key.startsWith("gemini-3.1-flash-lite") -> MINIMAL_TO_HIGH
+
+            key.startsWith("gemini-3-flash-preview") -> MINIMAL_TO_HIGH
+
+            key.contains("nano-banana-3") -> MINIMAL_MEDIUM_HIGH
+
+            key.startsWith("gemini-robotics-er-2") -> MINIMAL_TO_HIGH
 
             key.startsWith("gemini-3.1-pro") -> LOW_TO_HIGH
 

@@ -111,11 +111,62 @@ class LlmThinkingMappingTest {
     }
 
     @Test
-    fun claudeSwitchesToAdaptiveThinkingFrom45Onwards() {
-        assertTrue(LlmThinkingMapping.usesAdaptiveThinking("claude-opus-4-5"))
-        assertTrue(LlmThinkingMapping.usesAdaptiveThinking("claude-sonnet-4.6"))
+    fun ollamaWithoutCapabilitiesForwardsTheRequestedValue() {
+        assertNull(LlmThinkingMapping.ollamaThink(LlmThinkingLevel.DEFAULT, null))
+        assertEquals(false, LlmThinkingMapping.ollamaThink(LlmThinkingLevel.NONE, null))
+        assertEquals("minimal", LlmThinkingMapping.ollamaThink(LlmThinkingLevel.MINIMAL, null))
+        assertEquals("xhigh", LlmThinkingMapping.ollamaThink(LlmThinkingLevel.XHIGH, null))
+        assertEquals("max", LlmThinkingMapping.ollamaThink(LlmThinkingLevel.MAX, null))
+    }
+
+    @Test
+    fun claudeSwitchesToAdaptiveThinkingFrom46Onwards() {
+        assertFalse(LlmThinkingMapping.usesAdaptiveThinking("claude-opus-4-5"))
+        assertTrue(LlmThinkingMapping.usesAdaptiveThinking("claude-opus-4-6"))
+        assertTrue(LlmThinkingMapping.usesAdaptiveThinking("claude-sonnet-5-5"))
         assertFalse(LlmThinkingMapping.usesAdaptiveThinking("claude-3-7-sonnet"))
         assertFalse(LlmThinkingMapping.usesAdaptiveThinking("gpt-5.6-luna"))
+    }
+
+    @Test
+    fun claudeKeepsXHighOnlyWhereItIsDocumented() {
+        assertEquals("xhigh", LlmThinkingMapping.claudeEffort("claude-opus-5-5", LlmThinkingLevel.XHIGH))
+        assertEquals("xhigh", LlmThinkingMapping.claudeEffort("claude-opus-4-8", LlmThinkingLevel.XHIGH))
+        assertEquals("high", LlmThinkingMapping.claudeEffort("claude-opus-4-6", LlmThinkingLevel.XHIGH))
+        assertEquals("max", LlmThinkingMapping.claudeEffort("claude-opus-5-5", LlmThinkingLevel.MAX))
+        assertEquals("high", LlmThinkingMapping.claudeEffort("claude-opus-4-6", LlmThinkingLevel.MAX))
+    }
+
+    @Test
+    fun googleCoversTheRemainingDocumentedFamilies() {
+        assertEquals(
+            "minimal",
+            LlmThinkingMapping.googleThinkingConfig("gemini-3.1-flash-lite", LlmThinkingLevel.MINIMAL)?.thinkingLevel
+        )
+        assertEquals(
+            "minimal",
+            LlmThinkingMapping.googleThinkingConfig("gemini-3-flash-preview", LlmThinkingLevel.MINIMAL)?.thinkingLevel
+        )
+        assertEquals(
+            "minimal",
+            LlmThinkingMapping.googleThinkingConfig("gemini-robotics-er-2-preview", LlmThinkingLevel.MINIMAL)?.thinkingLevel
+        )
+        assertEquals(
+            "high",
+            LlmThinkingMapping.googleThinkingConfig("gemini-nano-banana-3", LlmThinkingLevel.XHIGH)?.thinkingLevel
+        )
+        assertEquals(
+            "high",
+            LlmThinkingMapping.googleThinkingConfig("gemini-3.1-flash-lite-image", LlmThinkingLevel.MEDIUM)?.thinkingLevel
+        )
+    }
+
+    @Test
+    fun unknownGeminiFourModelsKeepTheirRequestedLevel() {
+        assertEquals(
+            "xhigh",
+            LlmThinkingMapping.googleThinkingConfig("gemini-4-vega", LlmThinkingLevel.XHIGH)?.thinkingLevel
+        )
     }
 
     @Test
@@ -134,5 +185,27 @@ class LlmThinkingMappingTest {
         assertEquals(OpenCodeProtocol.MESSAGES, LlmThinkingMapping.openCodeProtocol("claude-opus-4-5"))
         assertEquals(OpenCodeProtocol.RESPONSES, LlmThinkingMapping.openCodeProtocol("gpt-5.6-luna"))
         assertEquals(OpenCodeProtocol.CHAT_COMPLETIONS, LlmThinkingMapping.openCodeProtocol("deepseek-chat"))
+    }
+
+    @Test
+    fun openCodeProtocolComesFromTheModelApiField() {
+        assertEquals(
+            OpenCodeProtocol.MESSAGES,
+            LlmThinkingMapping.openCodeProtocolFromApi("anthropic-messages")
+        )
+        assertEquals(
+            OpenCodeProtocol.RESPONSES,
+            LlmThinkingMapping.openCodeProtocolFromApi("openai-responses")
+        )
+        assertEquals(
+            OpenCodeProtocol.CHAT_COMPLETIONS,
+            LlmThinkingMapping.openCodeProtocolFromApi("openai-chat-completions")
+        )
+        assertEquals(
+            OpenCodeProtocol.CHAT_COMPLETIONS,
+            LlmThinkingMapping.openCodeProtocolFromApi("google-generative-ai")
+        )
+        assertNull(LlmThinkingMapping.openCodeProtocolFromApi(null))
+        assertNull(LlmThinkingMapping.openCodeProtocolFromApi("something-else"))
     }
 }

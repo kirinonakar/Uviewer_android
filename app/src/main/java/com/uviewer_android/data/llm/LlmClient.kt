@@ -38,6 +38,12 @@ class LlmClient(
     /** Reasoning efforts reported by the OpenCode `/models` response. */
     private val openCodeReasoningEfforts = ConcurrentHashMap<String, List<String>>()
 
+    /** API protocol reported by the OpenCode `/models` response. */
+    private val openCodeProtocols = ConcurrentHashMap<String, OpenCodeProtocol>()
+
+    /** Models whose metadata lookup was already attempted. */
+    private val openCodeMetadataAttempts = ConcurrentHashMap.newKeySet<String>()
+
     suspend fun complete(selectedText: String): LlmCompletion {
         require(selectedText.isNotBlank()) { "No text was selected." }
 
@@ -191,12 +197,11 @@ class LlmClient(
             LlmProvider.ZEN -> "https://opencode.ai/zen/v1"
             else -> error("Unsupported OpenCode provider")
         }
-        val request = Request.Builder()
+        val builder = Request.Builder()
             .url("$baseUrl/models")
-            .header("Authorization", "Bearer $apiKey")
             .header("x-opencode-session", openCodeSessionId)
-            .get()
-            .build()
+        if (apiKey != null) builder.header("Authorization", "Bearer $apiKey")
+        val request = builder.get().build()
 
         return execute(request) { response ->
             val modelArray = response.optJSONArray("data") ?: response.optJSONArray("models")
@@ -218,6 +223,10 @@ class LlmClient(
                                     .map { efforts.optString(it).trim() }
                                     .filter { it.isNotEmpty() }
                             }
+                        // The entry's `api` field is authoritative; prefixes
+                        // cannot tell models from the same family apart.
+                        LlmThinkingMapping.openCodeProtocolFromApi(model.optString("api"))
+                            ?.let { protocol -> openCodeProtocols[id] = protocol }
                         add(
                             LlmModelOption(
                                 id = id,
@@ -373,6 +382,23 @@ class LlmClient(
         }
     }
 
+    /**
+     * Loads the OpenCode model list once so protocol and reasoning metadata
+     * are known even when the model picker was never opened. A failure is
+     * ignored: the prefix-based fallback still builds a usable request.
+     */
+    private fun ensureOpenCodeMetadata(
+        provider: LlmProvider,
+        apiKey: String?,
+        model: String
+    ) {
+        if (openCodeProtocols.containsKey(model) || openCodeReasoningEfforts.containsKey(model)) {
+            return
+        }
+        if (!openCodeMetadataAttempts.add("${provider.storageKey}:$model")) return
+        runCatching { listOpenCodeModels(provider, apiKey) }
+    }
+
     private fun requestOpenCode(
         provider: LlmProvider,
         apiKey: String?,
@@ -383,13 +409,16 @@ class LlmClient(
     ): String {
         val apiModel = normalizeOpenCodeModel(model)
         val sessionId = openCodeSessionId
+        ensureOpenCodeMetadata(provider, apiKey, apiModel)
         val baseUrl = when (provider) {
             LlmProvider.OPENCODE_GO -> "https://opencode.ai/zen/go/v1"
             LlmProvider.ZEN -> "https://opencode.ai/zen/v1"
             else -> error("Unsupported OpenCode provider")
         }
 
-        return when (LlmThinkingMapping.openCodeProtocol(apiModel)) {
+        val protocol = openCodeProtocols[apiModel]
+            ?: LlmThinkingMapping.openCodeProtocol(apiModel)
+        return when (protocol) {
             OpenCodeProtocol.RESPONSES -> requestOpenCodeResponses(
                 url = "$baseUrl/responses",
                 apiKey = apiKey,
@@ -529,40 +558,52 @@ class LlmClient(
 
         val adaptiveThinking = LlmThinkingMapping.usesAdaptiveThinking(model)
         val thinkingBudget = LlmThinkingMapping.anthropicBudget(thinkingLevel)
+        val thinkingEnabled = thinkingLevel != LlmThinkingLevel.DEFAULT &&
+            thinkingLevel != LlmThinkingLevel.NONE
         // `max_tokens` covers the thinking budget and the visible answer, so
         // leave headroom instead of letting a large budget starve the answer.
         requestJson.put(
             "max_tokens",
-            if (adaptiveThinking) {
-                ANTHROPIC_MAX_OUTPUT_TOKENS
-            } else {
-                (ANTHROPIC_BASE_MAX_TOKENS + thinkingBudget)
+            when {
+                adaptiveThinking && thinkingEnabled -> ANTHROPIC_MAX_OUTPUT_TOKENS
+                adaptiveThinking -> ANTHROPIC_BASE_MAX_TOKENS
+                else -> (ANTHROPIC_BASE_MAX_TOKENS + thinkingBudget)
                     .coerceAtMost(ANTHROPIC_MAX_OUTPUT_TOKENS)
             }
         )
 
-        // Anthropic has no `none` effort value; omitting the field disables
-        // extended thinking, which is exactly what `none` means here.
-        if (thinkingLevel != LlmThinkingLevel.DEFAULT && thinkingLevel != LlmThinkingLevel.NONE) {
-            if (adaptiveThinking) {
-                // Claude 4.5+ replaced fixed budgets with adaptive thinking
-                // plus an effort hint.
-                requestJson.put("thinking", JSONObject().put("type", "adaptive"))
-                requestJson.put(
-                    "output_config",
-                    JSONObject().put(
-                        "effort",
-                        LlmThinkingMapping.claudeEffort(thinkingLevel)
+        if (adaptiveThinking) {
+            when {
+                thinkingEnabled -> {
+                    // Claude 4.6+ replaced fixed budgets with adaptive thinking
+                    // plus an effort hint.
+                    requestJson.put("thinking", JSONObject().put("type", "adaptive"))
+                    requestJson.put(
+                        "output_config",
+                        JSONObject().put(
+                            "effort",
+                            LlmThinkingMapping.claudeEffort(model, thinkingLevel)
+                        )
                     )
-                )
-            } else {
-                requestJson.put(
-                    "thinking",
-                    JSONObject()
-                        .put("type", "enabled")
-                        .put("budget_tokens", thinkingBudget)
-                )
+                }
+
+                // Newer Claude models think by default, so `none` has to be
+                // sent explicitly instead of being omitted like `default`.
+                thinkingLevel == LlmThinkingLevel.NONE ->
+                    requestJson.put("thinking", JSONObject().put("type", "disabled"))
+
+                else -> Unit
             }
+        } else if (thinkingEnabled) {
+            // Anthropic has no `none` effort value; omitting the field
+            // disables extended thinking on the models that predate adaptive
+            // thinking, which is exactly what `none` means here.
+            requestJson.put(
+                "thinking",
+                JSONObject()
+                    .put("type", "enabled")
+                    .put("budget_tokens", thinkingBudget)
+            )
         }
 
         val request = openCodeRequest(url, apiKey, requestJson, sessionId)
