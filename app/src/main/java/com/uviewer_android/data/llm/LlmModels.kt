@@ -44,9 +44,12 @@ enum class LlmThinkingLevel(val storageKey: String) {
             // Providers whose model list carries no capability metadata show
             // the full ladder; LlmClient maps a level to the closest value the
             // provider actually accepts. Google documents its supported levels
-            // per model family, so the picker can hide unusable options.
+            // per model family, so the picker can hide unusable options, and
+            // Claude models that always think cannot offer `none`.
             return when (provider) {
                 LlmProvider.GOOGLE -> LlmThinkingMapping.googleOptions(model.orEmpty())
+                LlmProvider.OPENCODE_GO,
+                LlmProvider.ZEN -> LlmThinkingMapping.openCodeOptions(model.orEmpty())
                 else -> entries
             }
         }

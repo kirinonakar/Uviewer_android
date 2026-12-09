@@ -19,7 +19,20 @@ internal data class OllamaThinkingSupport(
 internal enum class OpenCodeProtocol {
     RESPONSES,
     CHAT_COMPLETIONS,
-    MESSAGES
+    MESSAGES,
+    GENERATE_CONTENT
+}
+
+/** How a Claude model can turn thinking off. */
+internal enum class ClaudeThinkingDisable {
+    /** `thinking: {type: "disabled"}` is accepted. */
+    DISABLED,
+
+    /** The model only turns thinking off between tool calls. */
+    BETWEEN_TOOLS,
+
+    /** The model always thinks; the lowest effort is the best available. */
+    UNSUPPORTED
 }
 
 /**
@@ -57,9 +70,20 @@ internal object LlmThinkingMapping {
         LlmThinkingLevel.HIGH
     )
 
-    /** Claude 4.7/4.8 add `xhigh`; 5.x adds `max` on top of it. */
-    private val CLAUDE_XHIGH_EFFORTS = LOW_TO_XHIGH
+    /** Claude 4.6 adds `max`; 4.7/4.8 add `xhigh` as well. */
+    private val CLAUDE_MAX_EFFORTS = LOW_TO_HIGH + LlmThinkingLevel.MAX
     private val CLAUDE_FULL_EFFORTS = LOW_TO_XHIGH + LlmThinkingLevel.MAX
+
+    /**
+     * The `api` object of an OpenCode model can list several protocols; the
+     * dedicated Gemini endpoint wins over the generic chat translation.
+     */
+    private val OPENCODE_PROTOCOL_PRIORITY = listOf(
+        OpenCodeProtocol.RESPONSES,
+        OpenCodeProtocol.MESSAGES,
+        OpenCodeProtocol.GENERATE_CONTENT,
+        OpenCodeProtocol.CHAT_COMPLETIONS
+    )
 
     /** `claude-opus-4-5`, `claude-sonnet-4.6`, `claude-3-7-sonnet`, ... */
     private val CLAUDE_VERSION = Regex("""claude[^0-9]*(\d+)[.-](\d+)""")
@@ -172,8 +196,8 @@ internal object LlmThinkingMapping {
         val (major, minor) = claudeVersion(model) ?: return null
         return when {
             major >= 5 -> CLAUDE_FULL_EFFORTS
-            major == 4 && minor >= 7 -> CLAUDE_XHIGH_EFFORTS
-            major == 4 && minor >= 6 -> LOW_TO_HIGH
+            major == 4 && minor >= 7 -> CLAUDE_FULL_EFFORTS
+            major == 4 && minor >= 6 -> CLAUDE_MAX_EFFORTS
             else -> null
         }
     }
@@ -183,6 +207,22 @@ internal object LlmThinkingMapping {
         val major = match.groupValues[1].toIntOrNull() ?: return null
         val minor = match.groupValues[2].toIntOrNull() ?: return null
         return major to minor
+    }
+
+    /**
+     * `disabled` is not available on every Claude model: Opus 5.5 and the
+     * Fable/Mythos 5.x models always think, and Sonnet 5.5 only turns thinking
+     * off between tool calls.
+     */
+    fun claudeThinkingDisable(model: String): ClaudeThinkingDisable {
+        // Normalise `opus-5.5` and `opus-5-5` to the same shape.
+        val key = modelKey(model).replace('.', '-')
+        return when {
+            key.contains("opus-5-5") -> ClaudeThinkingDisable.UNSUPPORTED
+            key.contains("fable") || key.contains("mythos") -> ClaudeThinkingDisable.UNSUPPORTED
+            key.contains("sonnet-5-5") -> ClaudeThinkingDisable.BETWEEN_TOOLS
+            else -> ClaudeThinkingDisable.DISABLED
+        }
     }
 
     /** Budget for providers that still require `thinking.budget_tokens`. */
@@ -217,6 +257,10 @@ internal object LlmThinkingMapping {
             normalized.startsWith("minimax-") ||
                 normalized.startsWith("qwen3.") -> OpenCodeProtocol.MESSAGES
 
+            // Gemini models have a native generateContent endpoint; the
+            // gateway's chat translation does not forward thinkingLevel.
+            normalized.startsWith("gemini") -> OpenCodeProtocol.GENERATE_CONTENT
+
             else -> OpenCodeProtocol.CHAT_COMPLETIONS
         }
     }
@@ -236,12 +280,36 @@ internal object LlmThinkingMapping {
             normalized.contains("messages") -> OpenCodeProtocol.MESSAGES
             normalized.contains("chat") -> OpenCodeProtocol.CHAT_COMPLETIONS
             normalized.contains("completion") -> OpenCodeProtocol.CHAT_COMPLETIONS
-            // Gemini's native generateContent has no dedicated path here, so
-            // the gateway's OpenAI-compatible endpoint is used instead.
             normalized.contains("generatecontent") ||
-                normalized.contains("generativeai") -> OpenCodeProtocol.CHAT_COMPLETIONS
+                normalized.contains("generativeai") -> OpenCodeProtocol.GENERATE_CONTENT
 
             else -> null
+        }
+    }
+
+    /**
+     * Resolves the protocol from the keys of an OpenCode `api` object, which
+     * is an object per protocol (`{"responses": {"base_url": ...}}`), not a
+     * plain string.
+     */
+    fun openCodeProtocolFromApis(apiNames: Collection<String>): OpenCodeProtocol? {
+        return preferredOpenCodeProtocol(apiNames.mapNotNull { openCodeProtocolFromApi(it) })
+    }
+
+    fun preferredOpenCodeProtocol(protocols: Collection<OpenCodeProtocol>): OpenCodeProtocol? {
+        return OPENCODE_PROTOCOL_PRIORITY.firstOrNull { it in protocols }
+            ?: protocols.firstOrNull()
+    }
+
+    /** Levels offered by the settings picker for an OpenCode model. */
+    fun openCodeOptions(model: String): List<LlmThinkingLevel> {
+        if (model.isBlank()) return LlmThinkingLevel.entries
+        val cannotDisable = modelKey(model).contains("claude") &&
+            claudeThinkingDisable(model) == ClaudeThinkingDisable.UNSUPPORTED
+        return if (cannotDisable) {
+            LlmThinkingLevel.entries.filter { it != LlmThinkingLevel.NONE }
+        } else {
+            LlmThinkingLevel.entries
         }
     }
 

@@ -35,14 +35,17 @@ class LlmClient(
     /** Cached `/api/show` answers; capability discovery runs once per model. */
     private val ollamaThinkingCache = ConcurrentHashMap<String, OllamaThinkingSupport>()
 
-    /** Reasoning efforts reported by the OpenCode `/models` response. */
+    /**
+     * OpenCode metadata caches, keyed by `provider:model` so Go and Zen never
+     * reuse each other's answers.
+     */
     private val openCodeReasoningEfforts = ConcurrentHashMap<String, List<String>>()
-
-    /** API protocol reported by the OpenCode `/models` response. */
     private val openCodeProtocols = ConcurrentHashMap<String, OpenCodeProtocol>()
+    private val openCodeBaseUrls =
+        ConcurrentHashMap<String, Map<OpenCodeProtocol, String?>>()
 
-    /** Models whose metadata lookup was already attempted. */
-    private val openCodeMetadataAttempts = ConcurrentHashMap.newKeySet<String>()
+    /** Last metadata lookup attempt per `provider:model`, for retry backoff. */
+    private val openCodeMetadataAttempts = ConcurrentHashMap<String, Long>()
 
     suspend fun complete(selectedText: String): LlmCompletion {
         require(selectedText.isNotBlank()) { "No text was selected." }
@@ -54,6 +57,11 @@ class LlmClient(
         val thinkingLevel = userPreferencesRepository.getLlmThinkingLevel(provider)
         val systemPrompt = userPreferencesRepository.llmSystemPrompt.value
             .ifBlank { UserPreferencesRepository.DEFAULT_LLM_SYSTEM_PROMPT }
+        // Models that always think cannot honour `none`; the request falls back
+        // to the lowest effort, so the UI can tell the setting was adjusted.
+        val noneUnavailable = thinkingLevel == LlmThinkingLevel.NONE &&
+            (provider == LlmProvider.OPENCODE_GO || provider == LlmProvider.ZEN) &&
+            LlmThinkingMapping.claudeThinkingDisable(model) == ClaudeThinkingDisable.UNSUPPORTED
 
         return withContext(Dispatchers.IO) {
             val send: (LlmThinkingLevel) -> String = { level ->
@@ -86,7 +94,10 @@ class LlmClient(
                 }
             }
             try {
-                LlmCompletion(send(thinkingLevel))
+                LlmCompletion(
+                    text = send(thinkingLevel),
+                    thinkingLevelDowngraded = noneUnavailable
+                )
             } catch (e: IOException) {
                 // Retry once without the thinking option so a rejected level
                 // never blocks the explanation. Only errors that name the
@@ -213,20 +224,7 @@ class LlmClient(
                         .ifBlank { model.optString("model") }
                         .trim()
                     if (id.isNotBlank()) {
-                        // Remember which reasoning efforts this model accepts
-                        // so request building does not have to guess.
-                        model.optJSONObject("capabilities")
-                            ?.optJSONObject("reasoning")
-                            ?.optJSONArray("effort")
-                            ?.let { efforts ->
-                                openCodeReasoningEfforts[id] = (0 until efforts.length())
-                                    .map { efforts.optString(it).trim() }
-                                    .filter { it.isNotEmpty() }
-                            }
-                        // The entry's `api` field is authoritative; prefixes
-                        // cannot tell models from the same family apart.
-                        LlmThinkingMapping.openCodeProtocolFromApi(model.optString("api"))
-                            ?.let { protocol -> openCodeProtocols[id] = protocol }
+                        rememberOpenCodeMetadata(provider, id, model)
                         add(
                             LlmModelOption(
                                 id = id,
@@ -239,6 +237,49 @@ class LlmClient(
         }
     }
 
+    private fun openCodeCacheKey(provider: LlmProvider, model: String): String {
+        return "${provider.storageKey}:$model"
+    }
+
+    /**
+     * Stores the metadata of one model entry. Its `api` field is an object per
+     * protocol (`{"responses": {"base_url": ...}}`), not a plain string, and
+     * the base URL it carries is the endpoint the gateway expects.
+     */
+    private fun rememberOpenCodeMetadata(
+        provider: LlmProvider,
+        modelId: String,
+        model: JSONObject
+    ) {
+        val key = openCodeCacheKey(provider, modelId)
+        model.optJSONObject("capabilities")
+            ?.optJSONObject("reasoning")
+            ?.optJSONArray("effort")
+            ?.let { efforts ->
+                openCodeReasoningEfforts[key] = (0 until efforts.length())
+                    .map { efforts.optString(it).trim() }
+                    .filter { it.isNotEmpty() }
+            }
+
+        val api = model.optJSONObject("api") ?: return
+        val baseUrls = mutableMapOf<OpenCodeProtocol, String?>()
+        val names = api.keys()
+        while (names.hasNext()) {
+            val name = names.next()
+            val protocol = LlmThinkingMapping.openCodeProtocolFromApi(name) ?: continue
+            if (baseUrls.containsKey(protocol)) continue
+            baseUrls[protocol] = api.optJSONObject(name)
+                ?.optString("base_url")
+                ?.trim()
+                ?.takeIf { it.startsWith("https://") }
+        }
+        if (baseUrls.isEmpty()) return
+        openCodeBaseUrls[key] = baseUrls
+        LlmThinkingMapping.preferredOpenCodeProtocol(baseUrls.keys)?.let { protocol ->
+            openCodeProtocols[key] = protocol
+        }
+    }
+
     private fun requestGoogle(
         apiKey: String,
         model: String,
@@ -246,6 +287,31 @@ class LlmClient(
         systemPrompt: String,
         selectedText: String
     ): String {
+        val requestJson = googleRequestBody(model, thinkingLevel, systemPrompt, selectedText)
+
+        val googleModel = model.removePrefix("models/")
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/" +
+            "${encodePathSegment(googleModel)}:generateContent"
+        val request = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+            .header("x-goog-api-client", "uviewer-android/1.0")
+            .post(requestJson.toString().jsonRequestBody())
+            .build()
+
+        return execute(request) { response -> parseGoogleResponse(response) }
+    }
+
+    /**
+     * Shared by the direct Google call and OpenCode's Gemini endpoint so both
+     * keep the same `thinkingConfig` shape.
+     */
+    private fun googleRequestBody(
+        model: String,
+        thinkingLevel: LlmThinkingLevel,
+        systemPrompt: String,
+        selectedText: String
+    ): JSONObject {
         val requestJson = JSONObject()
             .put(
                 "systemInstruction",
@@ -274,36 +340,27 @@ class LlmClient(
                 JSONObject().put("thinkingConfig", thinkingConfig)
             )
         }
+        return requestJson
+    }
 
-        val googleModel = model.removePrefix("models/")
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/" +
-            "${encodePathSegment(googleModel)}:generateContent"
-        val request = Request.Builder()
-            .url(url)
-            .header("x-goog-api-key", apiKey)
-            .header("x-goog-api-client", "uviewer-android/1.0")
-            .post(requestJson.toString().jsonRequestBody())
-            .build()
-
-        return execute(request) { response ->
-            val candidates = response.optJSONArray("candidates")
-                ?: throw IOException("Google returned no candidates.")
-            val text = buildString {
-                for (i in 0 until candidates.length()) {
-                    val parts = candidates.optJSONObject(i)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?: continue
-                    for (j in 0 until parts.length()) {
-                        val part = parts.optJSONObject(j) ?: continue
-                        if (!part.optBoolean("thought", false)) {
-                            append(part.optString("text", ""))
-                        }
+    private fun parseGoogleResponse(response: JSONObject): String {
+        val candidates = response.optJSONArray("candidates")
+            ?: throw IOException("Google returned no candidates.")
+        val text = buildString {
+            for (i in 0 until candidates.length()) {
+                val parts = candidates.optJSONObject(i)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?: continue
+                for (j in 0 until parts.length()) {
+                    val part = parts.optJSONObject(j) ?: continue
+                    if (!part.optBoolean("thought", false)) {
+                        append(part.optString("text", ""))
                     }
                 }
             }
-            text.requireResponseText()
         }
+        return text.requireResponseText()
     }
 
     private fun requestOllamaCloud(
@@ -392,10 +449,16 @@ class LlmClient(
         apiKey: String?,
         model: String
     ) {
-        if (openCodeProtocols.containsKey(model) || openCodeReasoningEfforts.containsKey(model)) {
+        val key = openCodeCacheKey(provider, model)
+        if (openCodeProtocols.containsKey(key) || openCodeReasoningEfforts.containsKey(key)) {
             return
         }
-        if (!openCodeMetadataAttempts.add("${provider.storageKey}:$model")) return
+        // A failed lookup is retried after a cool-down instead of being
+        // disabled until the next app start.
+        val now = System.currentTimeMillis()
+        val lastAttempt = openCodeMetadataAttempts[key]
+        if (lastAttempt != null && now - lastAttempt < OPENCODE_METADATA_RETRY_MS) return
+        openCodeMetadataAttempts[key] = now
         runCatching { listOpenCodeModels(provider, apiKey) }
     }
 
@@ -410,14 +473,19 @@ class LlmClient(
         val apiModel = normalizeOpenCodeModel(model)
         val sessionId = openCodeSessionId
         ensureOpenCodeMetadata(provider, apiKey, apiModel)
-        val baseUrl = when (provider) {
-            LlmProvider.OPENCODE_GO -> "https://opencode.ai/zen/go/v1"
-            LlmProvider.ZEN -> "https://opencode.ai/zen/v1"
-            else -> error("Unsupported OpenCode provider")
-        }
-
-        val protocol = openCodeProtocols[apiModel]
+        val metadataKey = openCodeCacheKey(provider, apiModel)
+        val protocol = openCodeProtocols[metadataKey]
             ?: LlmThinkingMapping.openCodeProtocol(apiModel)
+        // The model list reports where each protocol lives; fall back to the
+        // provider base URL when the metadata is unavailable.
+        val baseUrl = openCodeBaseUrls[metadataKey]?.get(protocol)
+            ?: if (protocol == OpenCodeProtocol.GENERATE_CONTENT) {
+                OPENCODE_GENERATE_CONTENT_BASE_URL
+            } else {
+                defaultOpenCodeBaseUrl(provider)
+            }
+        val reasoningEfforts = openCodeReasoningEfforts[metadataKey].orEmpty()
+
         return when (protocol) {
             OpenCodeProtocol.RESPONSES -> requestOpenCodeResponses(
                 url = "$baseUrl/responses",
@@ -426,6 +494,7 @@ class LlmClient(
                 thinkingLevel = thinkingLevel,
                 systemPrompt = systemPrompt,
                 selectedText = selectedText,
+                reasoningEfforts = reasoningEfforts,
                 sessionId = sessionId
             )
 
@@ -436,6 +505,7 @@ class LlmClient(
                 thinkingLevel = thinkingLevel,
                 systemPrompt = systemPrompt,
                 selectedText = selectedText,
+                reasoningEfforts = reasoningEfforts,
                 sessionId = sessionId
             )
 
@@ -448,6 +518,25 @@ class LlmClient(
                 selectedText = selectedText,
                 sessionId = sessionId
             )
+
+            OpenCodeProtocol.GENERATE_CONTENT -> requestOpenCodeGenerateContent(
+                url = "$baseUrl/v1beta/models/" +
+                    "${encodePathSegment(apiModel)}:generateContent",
+                apiKey = apiKey,
+                model = apiModel,
+                thinkingLevel = thinkingLevel,
+                systemPrompt = systemPrompt,
+                selectedText = selectedText,
+                sessionId = sessionId
+            )
+        }
+    }
+
+    private fun defaultOpenCodeBaseUrl(provider: LlmProvider): String {
+        return when (provider) {
+            LlmProvider.OPENCODE_GO -> "https://opencode.ai/zen/go/v1"
+            LlmProvider.ZEN -> "https://opencode.ai/zen/v1"
+            else -> error("Unsupported OpenCode provider")
         }
     }
 
@@ -458,6 +547,7 @@ class LlmClient(
         thinkingLevel: LlmThinkingLevel,
         systemPrompt: String,
         selectedText: String,
+        reasoningEfforts: List<String>,
         sessionId: String?
     ): String {
         val requestJson = JSONObject()
@@ -469,10 +559,7 @@ class LlmClient(
         // OpenAI-compatible Responses APIs use reasoning.effort. Default is
         // deliberately omitted, and the effort is only clamped when the model
         // list reported which values this model supports.
-        val effort = LlmThinkingMapping.openCodeEffort(
-            thinkingLevel,
-            openCodeReasoningEfforts[model].orEmpty()
-        )
+        val effort = LlmThinkingMapping.openCodeEffort(thinkingLevel, reasoningEfforts)
         if (effort != null) {
             requestJson.put("reasoning", JSONObject().put("effort", effort))
         }
@@ -505,6 +592,7 @@ class LlmClient(
         thinkingLevel: LlmThinkingLevel,
         systemPrompt: String,
         selectedText: String,
+        reasoningEfforts: List<String>,
         sessionId: String?
     ): String {
         val requestJson = JSONObject()
@@ -517,10 +605,7 @@ class LlmClient(
             )
             .put("stream", false)
 
-        val effort = LlmThinkingMapping.openCodeEffort(
-            thinkingLevel,
-            openCodeReasoningEfforts[model].orEmpty()
-        )
+        val effort = LlmThinkingMapping.openCodeEffort(thinkingLevel, reasoningEfforts)
         if (effort != null) {
             requestJson.put("reasoning_effort", effort)
         }
@@ -589,8 +674,23 @@ class LlmClient(
 
                 // Newer Claude models think by default, so `none` has to be
                 // sent explicitly instead of being omitted like `default`.
-                thinkingLevel == LlmThinkingLevel.NONE ->
-                    requestJson.put("thinking", JSONObject().put("type", "disabled"))
+                // Not every model accepts `disabled`, though.
+                thinkingLevel == LlmThinkingLevel.NONE -> when (
+                    LlmThinkingMapping.claudeThinkingDisable(model)
+                ) {
+                    ClaudeThinkingDisable.DISABLED ->
+                        requestJson.put("thinking", JSONObject().put("type", "disabled"))
+
+                    ClaudeThinkingDisable.BETWEEN_TOOLS ->
+                        requestJson.put("thinking", JSONObject().put("type", "between_tools"))
+
+                    // Thinking cannot be turned off at all, so run at the
+                    // lowest effort instead of failing the request.
+                    ClaudeThinkingDisable.UNSUPPORTED -> {
+                        requestJson.put("thinking", JSONObject().put("type", "adaptive"))
+                        requestJson.put("output_config", JSONObject().put("effort", "low"))
+                    }
+                }
 
                 else -> Unit
             }
@@ -620,6 +720,22 @@ class LlmClient(
             }
             text.requireResponseText()
         }
+    }
+
+    private fun requestOpenCodeGenerateContent(
+        url: String,
+        apiKey: String?,
+        model: String,
+        thinkingLevel: LlmThinkingLevel,
+        systemPrompt: String,
+        selectedText: String,
+        sessionId: String?
+    ): String {
+        // Gemini keeps its own request shape behind the gateway, so reuse the
+        // Google payload instead of translating the level into an effort.
+        val requestJson = googleRequestBody(model, thinkingLevel, systemPrompt, selectedText)
+        val request = openCodeRequest(url, apiKey, requestJson, sessionId)
+        return execute(request) { response -> parseGoogleResponse(response) }
     }
 
     private fun openCodeRequest(
@@ -739,6 +855,12 @@ class LlmClient(
         const val ANTHROPIC_BASE_MAX_TOKENS = 16_384
         const val ANTHROPIC_MAX_OUTPUT_TOKENS = 32_000
 
+        /** How long a failed OpenCode metadata lookup waits before retrying. */
+        const val OPENCODE_METADATA_RETRY_MS = 5 * 60 * 1000L
+
+        /** Native Gemini endpoint used when the model list has no base URL. */
+        const val OPENCODE_GENERATE_CONTENT_BASE_URL = "https://opencode.ai/inference/google"
+
         /**
          * Fragments providers use when they reject a thinking option, so a
          * plain bad request is not mistaken for a rejected level.
@@ -765,8 +887,10 @@ class LlmClient(
 
 /**
  * Result of an explanation request. [thinkingLevelDowngraded] is set when the
- * model rejected the requested level and the request was retried with the
- * provider default, so the UI can tell the user their setting was not used.
+ * requested level could not be used: either the model rejected it and the
+ * request was retried with the provider default, or the model cannot disable
+ * thinking at all and the lowest effort was used instead. The UI uses it to
+ * tell the user their setting was adjusted.
  */
 data class LlmCompletion(
     val text: String,

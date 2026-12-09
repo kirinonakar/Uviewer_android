@@ -129,12 +129,14 @@ class LlmThinkingMappingTest {
     }
 
     @Test
-    fun claudeKeepsXHighOnlyWhereItIsDocumented() {
+    fun claudeKeepsXHighAndMaxOnlyWhereTheyAreDocumented() {
         assertEquals("xhigh", LlmThinkingMapping.claudeEffort("claude-opus-5-5", LlmThinkingLevel.XHIGH))
         assertEquals("xhigh", LlmThinkingMapping.claudeEffort("claude-opus-4-8", LlmThinkingLevel.XHIGH))
         assertEquals("high", LlmThinkingMapping.claudeEffort("claude-opus-4-6", LlmThinkingLevel.XHIGH))
         assertEquals("max", LlmThinkingMapping.claudeEffort("claude-opus-5-5", LlmThinkingLevel.MAX))
-        assertEquals("high", LlmThinkingMapping.claudeEffort("claude-opus-4-6", LlmThinkingLevel.MAX))
+        assertEquals("max", LlmThinkingMapping.claudeEffort("claude-opus-4-8", LlmThinkingLevel.MAX))
+        // Claude 4.6 accepts `max` but not `xhigh`.
+        assertEquals("max", LlmThinkingMapping.claudeEffort("claude-opus-4-6", LlmThinkingLevel.MAX))
     }
 
     @Test
@@ -202,10 +204,55 @@ class LlmThinkingMappingTest {
             LlmThinkingMapping.openCodeProtocolFromApi("openai-chat-completions")
         )
         assertEquals(
-            OpenCodeProtocol.CHAT_COMPLETIONS,
+            OpenCodeProtocol.GENERATE_CONTENT,
             LlmThinkingMapping.openCodeProtocolFromApi("google-generative-ai")
         )
         assertNull(LlmThinkingMapping.openCodeProtocolFromApi(null))
         assertNull(LlmThinkingMapping.openCodeProtocolFromApi("something-else"))
+    }
+
+    @Test
+    fun openCodeProtocolIsReadFromTheApiObjectKeys() {
+        assertEquals(
+            OpenCodeProtocol.GENERATE_CONTENT,
+            LlmThinkingMapping.openCodeProtocolFromApis(
+                listOf("google-generative-ai", "openai-chat-completions")
+            )
+        )
+        assertEquals(
+            OpenCodeProtocol.MESSAGES,
+            LlmThinkingMapping.openCodeProtocolFromApis(listOf("anthropic-messages"))
+        )
+        assertNull(LlmThinkingMapping.openCodeProtocolFromApis(emptyList()))
+    }
+
+    @Test
+    fun claudeModelsThatAlwaysThinkCannotDisableIt() {
+        assertEquals(
+            ClaudeThinkingDisable.UNSUPPORTED,
+            LlmThinkingMapping.claudeThinkingDisable("claude-opus-5-5")
+        )
+        assertEquals(
+            ClaudeThinkingDisable.UNSUPPORTED,
+            LlmThinkingMapping.claudeThinkingDisable("claude-opus-5.5")
+        )
+        assertEquals(
+            ClaudeThinkingDisable.UNSUPPORTED,
+            LlmThinkingMapping.claudeThinkingDisable("claude-fable-5-1")
+        )
+        assertEquals(
+            ClaudeThinkingDisable.BETWEEN_TOOLS,
+            LlmThinkingMapping.claudeThinkingDisable("claude-sonnet-5-5")
+        )
+        assertEquals(
+            ClaudeThinkingDisable.DISABLED,
+            LlmThinkingMapping.claudeThinkingDisable("claude-opus-4-6")
+        )
+    }
+
+    @Test
+    fun openCodeHidesNoneWhenThinkingCannotBeDisabled() {
+        assertFalse(LlmThinkingLevel.NONE in LlmThinkingMapping.openCodeOptions("claude-opus-5-5"))
+        assertTrue(LlmThinkingLevel.NONE in LlmThinkingMapping.openCodeOptions("claude-opus-4-6"))
     }
 }
