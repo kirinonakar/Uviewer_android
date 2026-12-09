@@ -341,6 +341,11 @@ internal object LlmThinkingMapping {
         // must be omitted instead of sending a level it will ignore.
         if (reasoningSupported == false) return null
         if (level == LlmThinkingLevel.NONE) {
+            // DeepSeek turns reasoning off with `thinking.type: "disabled"`
+            // (Chat Completions) or `reasoning.effort: "none"` (Responses), so
+            // the switch works even when the effort list has no `none` and no
+            // `toggle` flag was reported.
+            if (model != null && isDeepSeekModel(model)) return OPENCODE_DISABLED_EFFORT
             // `none` is not an effort, so it only works when the model
             // advertises it or exposes the separate toggle flag.
             return when {
@@ -437,6 +442,11 @@ internal object LlmThinkingMapping {
         reasoningToggle: Boolean? = null,
         model: String? = null
     ): LlmThinkingLevel? {
+        // A model without reasoning is already "off", so `none` is never a
+        // downgrade there and no warning should be shown.
+        if (level == LlmThinkingLevel.NONE && reasoningSupported == false) {
+            return LlmThinkingLevel.NONE
+        }
         val effort = openCodeEffort(
             level,
             supportedValues,

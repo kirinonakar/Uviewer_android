@@ -333,13 +333,14 @@ class LlmThinkingMappingTest {
                 model = "deepseek-v4"
             )
         )
+        // A model that does not advertise the toggle must still omit the field.
         assertNull(
             LlmThinkingMapping.openCodeEffort(
                 level = LlmThinkingLevel.NONE,
                 supportedValues = listOf("low", "high", "max"),
                 reasoningSupported = true,
                 reasoningToggle = false,
-                model = "deepseek-v4"
+                model = "gpt-5.6-luna"
             )
         )
     }
@@ -396,5 +397,40 @@ class LlmThinkingMappingTest {
         assertTrue(LlmThinkingMapping.deepSeekUsesThinkingToggle("deepseek-flash"))
         assertTrue(LlmThinkingMapping.deepSeekUsesThinkingToggle("deepseek-v4"))
         assertFalse(LlmThinkingMapping.deepSeekUsesThinkingToggle("gpt-5.6-luna"))
+    }
+
+    @Test
+    fun deepSeekWithoutToggleMetadataIsNotReportedAsADowngrade() {
+        // OpenCode Go deepseek reports effort = [low, high, max] and may omit
+        // `toggle`; Chat Completions still disables reasoning with
+        // thinking.type, so `none` must not be reported as a fallback.
+        assertEquals(
+            "none",
+            LlmThinkingMapping.openCodeEffort(
+                LlmThinkingLevel.NONE,
+                listOf("low", "high", "max"),
+                reasoningSupported = true,
+                model = "deepseek-v4"
+            )
+        )
+        assertEquals(
+            LlmThinkingLevel.NONE,
+            LlmThinkingMapping.openCodeAppliedLevel(
+                LlmThinkingLevel.NONE,
+                listOf("low", "high", "max"),
+                reasoningSupported = true,
+                model = "deepseek-v4"
+            )
+        )
+        // A model that never reasons is already off for `none`.
+        assertEquals(
+            LlmThinkingLevel.NONE,
+            LlmThinkingMapping.openCodeAppliedLevel(
+                LlmThinkingLevel.NONE,
+                emptyList(),
+                reasoningSupported = false,
+                model = "plain-model"
+            )
+        )
     }
 }
